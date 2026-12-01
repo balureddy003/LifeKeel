@@ -64,13 +64,13 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: javascript-typescript
       # Code scanning is not enabled on this repo, so uploading results fails the job.
       # Keep the SARIF as a workflow artifact instead. To get alerts in the Security tab,
       # enable code scanning in repo settings, then remove `upload: never` and the artifact step.
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           upload: never
           output: codeql-results
