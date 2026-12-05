@@ -27,9 +27,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1177.0",
-    "@aws-sdk/s3-request-presigner": "^3.1177.0",
-    "@fastify/compress": "^9.3.0",
+    "@aws-sdk/client-s3": "^3.1183.0",
+    "@aws-sdk/s3-request-presigner": "^3.1183.0",
+    "@fastify/compress": "^9.3.1",
     "@fastify/cookie": "^11.1.5",
     "@fastify/cors": "^11.4.3",
     "@fastify/helmet": "^13.2.0",
@@ -53,8 +53,8 @@
     "ioredis": "^5.11.1",
     "jose": "^5.9.0",
     "js-yaml": "^4.1.0",
-    "lru-cache": "^11.5.3",
-    "mailparser": "^3.15.0",
+    "lru-cache": "^11.5.4",
+    "mailparser": "^3.15.2",
     "mammoth": "^1.9.0",
     "mongodb": "^7.9.1",
     "node-cron": "^4.2.1",
