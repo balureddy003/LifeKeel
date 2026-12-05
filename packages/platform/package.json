@@ -27,7 +27,7 @@
     "@lifekeel/runtime": "workspace:*",
     "@opentelemetry/api": "^1.10.0",
     "jose": "^5.9.0",
-    "lru-cache": "^11.5.3",
+    "lru-cache": "^11.5.4",
     "mongodb": "^7.9.1",
     "openai": "^6.41.0",
     "zod": "^4.6.6"
