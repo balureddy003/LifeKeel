@@ -24,7 +24,7 @@
   "dependencies": {
     "@lifekeel/runtime": "workspace:*",
     "@lifekeel/specifications": "workspace:*",
-    "mongodb": "^7.9.1"
+    "mongodb": "^7.10.0"
   },
   "devDependencies": {
     "@lifekeel/eslint-config": "workspace:*",
