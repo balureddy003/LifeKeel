@@ -7,7 +7,7 @@
 # carries only Node, the compiled app, production node_modules and the OCR
 # and font packages it calls at runtime.
 
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 WORKDIR /app
 
@@ -32,7 +32,7 @@ RUN pnpm exec turbo run build --filter=@lifekeel/api
 # Production dependencies — native modules (better-sqlite3) compile here, with
 # the build tools, so the runtime stage never needs them.
 # ─────────────────────────────────────────────────────────────────────────────
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS prod-deps
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS prod-deps
 
 WORKDIR /app
 RUN apk add --no-cache python3 make g++ py3-setuptools
@@ -52,7 +52,7 @@ RUN pnpm pkg delete scripts.prepare && pnpm install --frozen-lockfile --prod
 # ─────────────────────────────────────────────────────────────────────────────
 # Runtime stage
 # ─────────────────────────────────────────────────────────────────────────────
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 
 ENV NODE_ENV=production
 ENV PORT=3001
