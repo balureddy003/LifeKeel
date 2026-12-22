@@ -30,6 +30,9 @@ import {
 import { cascadeLegacyMemberRemoval } from './family-legacy.js'
 import { getAuditLogger } from '../audit/audit-log.js'
 import { displayNameError } from '../validation/display-name.js'
+import { isDuplicateKey } from '../auth/household.js'
+import { isCalendarDate } from '../validation/calendar-date.js'
+import { removePushDevicesFor } from '../delivery/push-devices.js'
 
 const log = createLogger({ service: 'family-group', version: '0.0.0' })
 
@@ -43,14 +46,12 @@ export type FamilyRole = 'organizer' | 'parent' | 'adult' | 'child'
 // exactly the failure mode a clean 400 here should have prevented.
 const VALID_ROLES: readonly FamilyRole[] = ['organizer', 'parent', 'adult', 'child']
 
+const ORGANIZER_MUST_BE_ADULT = 'An organizer must be 18 or over'
+
 // Strict 'YYYY-MM-DD' + a real calendar date (rejects '2024-02-30') and not
 // in the future — a birthdate can't post-date "today."
-function isValidDateOfBirth(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const d = new Date(`${value}T00:00:00Z`)
-  if (Number.isNaN(d.getTime())) return false
-  if (d.toISOString().slice(0, 10) !== value) return false
-  return d.getTime() <= Date.now()
+function isValidDateOfBirth(value: unknown): boolean {
+  return isCalendarDate(value) && Date.parse(`${value}T00:00:00Z`) <= Date.now()
 }
 
 // Exported for family-join.ts (PRD-110) — an approved join request pushes a
@@ -267,11 +268,20 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
       updated_at: new Date(),
     }
 
-    try {
-      await groups.insertOne(doc)
-    } catch {
-      // Unique index race — another request for this tenant created one first.
-      return reply.status(409).send({ error: 'Family already exists for this account' })
+    // Two unique indexes can refuse the insert. A taken invite code (six hex
+    // characters, shared by every family) needs another code; only a second
+    // family for this account is a conflict.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await groups.insertOne(doc)
+        break
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err
+        if (await groups.findOne({}))
+          return reply.status(409).send({ error: 'Family already exists for this account' })
+        if (attempt === 5) throw err
+        doc.invite_code = generateInviteCode()
+      }
     }
 
     log.info({ tenant_id, familyId: doc.id }, 'Family created')
@@ -308,10 +318,12 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
   }>('/family/members', async (req, reply) => {
     const { tenant_id } = req.authContext
     const { name, email, role, date_of_birth, relationship_label } = req.body ?? {}
-    if (!name?.trim() || !role)
+    if (typeof name !== 'string' || !name.trim() || !role)
       return reply.status(400).send({ error: 'Member name and role required' })
     const memberNameError = displayNameError(name, 'Member name')
     if (memberNameError) return reply.status(400).send({ error: memberNameError })
+    if (email != null && typeof email !== 'string')
+      return reply.status(400).send({ error: 'Invalid email' })
     if (!VALID_ROLES.includes(role)) {
       return reply
         .status(400)
@@ -322,6 +334,8 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
         .status(400)
         .send({ error: "Invalid date of birth. Use 'YYYY-MM-DD', not in the future." })
     }
+    if (role === 'organizer' && isMinorMember({ role, date_of_birth }))
+      return reply.status(400).send({ error: ORGANIZER_MUST_BE_ADULT })
     if (relationship_label !== undefined) {
       if (!VALID_RELATIONSHIP_LABELS.includes(relationship_label))
         return reply.status(400).send({ error: 'Invalid relationship_label' })
@@ -338,6 +352,8 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
       role,
       status: 'pending',
       joined_at: new Date().toISOString(),
+      // Same record PATCH keeps, so the lockout rules hold for them too.
+      ...(role === 'organizer' ? { made_organizer_by: req.authContext.user_id } : {}),
       ...(date_of_birth ? { date_of_birth } : {}),
       ...(relationship_label ? { relationship_label } : {}),
     }
@@ -405,6 +421,27 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
           .send({ error: 'Only the person who made someone an organizer can change their role.' })
       }
     }
+
+    // Age decides who counts as an adult, so changing an organizer's date of
+    // birth is the same power as changing their role.
+    if (
+      roleTarget?.role === 'organizer' &&
+      date_of_birth !== undefined &&
+      roleTarget.id !== roleActor?.id &&
+      roleTarget.made_organizer_by !== req.authContext.user_id
+    )
+      return reply
+        .status(409)
+        .send({ error: 'Only the organizer themselves can change their date of birth.' })
+    if (
+      roleTarget &&
+      (role ?? roleTarget.role) === 'organizer' &&
+      isMinorMember({
+        role: 'organizer',
+        date_of_birth: date_of_birth ?? roleTarget.date_of_birth,
+      })
+    )
+      return reply.status(400).send({ error: ORGANIZER_MUST_BE_ADULT })
 
     // Labels only make sense on children — check against the effective
     // role (a single PATCH may set role and label together).
@@ -590,6 +627,8 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
           { $set: { status: 'removed', sessions_revoked_at: new Date(), updated_at: new Date() } },
         )
       await db.collection('family_member_invites').deleteMany({ tenant_id, member_id: removed.id })
+      if (removed.user_id || removed.status === 'active')
+        await removePushDevicesFor(db, tenant_id, userIds)
       getAuditLogger()?.fromRequest(req, 'family.member_removed', 'family_member', removed.id, {
         had_login: Boolean(removed.user_id) || removed.status === 'active',
       })
@@ -615,7 +654,9 @@ export function registerFamilyGroupRoutes(fastify: FastifyInstance, db: Db): voi
     if (!(await isFamilyOrganizer(db, tenant_id, req.authContext.user_id))) {
       return reply.status(403).send({ error: 'Only the organizer can set the family context' })
     }
-    const note = (req.body?.note ?? '').trim().slice(0, 500)
+    const rawNote = req.body?.note ?? ''
+    if (typeof rawNote !== 'string') return reply.status(400).send({ error: 'note must be text' })
+    const note = rawNote.trim().slice(0, 500)
     const result = (await groupsFor(tenant_id).findOneAndUpdate(
       {},
       note

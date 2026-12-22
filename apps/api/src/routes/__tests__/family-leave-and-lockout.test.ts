@@ -7,13 +7,26 @@
  *    handover made under pressure cannot lock the victim out, and the victim can always
  *    take control back.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { MongoClient, type Db } from 'mongodb'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import { registerFamilyGroupRoutes } from '../family-group.js'
 
 const T = 't-leave'
+
+/** Invite codes to hand out first; random ones after that. */
+const codes: string[] = []
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>()
+  return {
+    ...actual,
+    randomBytes: (size: number) => {
+      const next = size === 4 ? codes.shift() : undefined
+      return next ? Buffer.from(`${next}00`, 'hex') : actual.randomBytes(size)
+    },
+  }
+})
 let mongod: MongoMemoryServer
 let client: MongoClient
 let db: Db
@@ -58,17 +71,15 @@ beforeEach(async () => {
   user = 'ife'
   roles = ['owner']
   for (const c of await db.listCollections().toArray()) await db.collection(c.name).deleteMany({})
-  await db
-    .collection('users')
-    .insertMany(
-      ['ife', 'marcus', 'ned', 'teen'].map((id) => ({
-        tenant_id: T,
-        id,
-        email: `${id}@x.test`,
-        status: 'active',
-        roles: ['viewer'],
-      })),
-    )
+  await db.collection('users').insertMany(
+    ['ife', 'marcus', 'ned', 'teen'].map((id) => ({
+      tenant_id: T,
+      id,
+      email: `${id}@x.test`,
+      status: 'active',
+      roles: ['viewer'],
+    })),
+  )
   await db.collection('family_groups').insertOne({
     id: 'fam',
     tenant_id: T,
@@ -101,6 +112,24 @@ describe('leaving on your own', () => {
     expect(r.statusCode).toBe(200)
     expect((await members()).some((x) => x.id === 'ned')).toBe(false)
     expect(await userStatus('ned')).toBe('removed')
+  })
+
+  it('stops alerts to the devices of whoever left, and to devices nobody can account for', async () => {
+    for (const name of ['web_push_subscriptions', 'mobile_push_tokens']) {
+      await db.collection(name).insertMany([
+        { tenant_id: T, user_id: 'ned', endpoint: `${name}-ned`, token: 'ned' },
+        { tenant_id: T, user_id: 'ife', endpoint: `${name}-ife`, token: 'ife' },
+        { tenant_id: T, endpoint: `${name}-old`, token: 'old' },
+        { tenant_id: 'other', user_id: 'ned', endpoint: `${name}-other`, token: 'other' },
+      ])
+    }
+    user = 'ned'
+    roles = ['viewer']
+    expect((await del('ned')).statusCode).toBe(200)
+    for (const name of ['web_push_subscriptions', 'mobile_push_tokens']) {
+      const left = await db.collection(name).find({}).sort({ token: 1 }).toArray()
+      expect(left.map((d) => d['token'])).toEqual(['ife', 'other'])
+    }
   })
 
   it('an adult still cannot remove someone else', async () => {
@@ -203,5 +232,63 @@ describe('a handover cannot lock the person out', () => {
   it('a sole organizer cannot step down and leave nobody in charge', async () => {
     user = 'ife'
     expect((await patch('ife', { role: 'adult' })).statusCode).toBe(409)
+  })
+})
+
+describe('an organizer added to the list, and age', () => {
+  const add = (payload: object) =>
+    app.inject({ method: 'POST', url: '/family/members', payload: { name: 'Bo', ...payload } })
+
+  it('records who made them one, so the one who did can undo it', async () => {
+    expect((await add({ role: 'organizer' })).statusCode).toBe(201)
+    const doc = await db.collection('family_groups').findOne({ tenant_id: T })
+    const bo = doc!['members'].find((x: { name: string }) => x.name === 'Bo')
+    expect(bo.made_organizer_by).toBe('ife')
+    expect((await patch(bo.id, { role: 'adult' })).statusCode).toBe(200)
+  })
+
+  it('an organizer has to be an adult', async () => {
+    expect((await add({ role: 'organizer', date_of_birth: '2015-01-01' })).statusCode).toBe(400)
+    expect((await patch('teen', { role: 'organizer' })).statusCode).toBe(400)
+    expect((await patch('ife', { date_of_birth: '2015-01-01' })).statusCode).toBe(400)
+  })
+
+  it('whoever was made an organizer cannot lock out the one who did it by changing their age', async () => {
+    await patch('marcus', { role: 'organizer' })
+    user = 'marcus'
+    roles = ['viewer']
+    expect((await patch('ife', { date_of_birth: '1980-01-01' })).statusCode).toBe(409)
+    user = 'ife'
+    expect((await patch('marcus', { date_of_birth: '1980-01-01' })).statusCode).toBe(200)
+  })
+
+  it('answers 400, not 500, to mistyped fields', async () => {
+    for (const bad of [{ name: 7 }, { email: 7 }, { date_of_birth: 7 }])
+      expect((await add({ role: 'adult', ...bad })).statusCode).toBe(400)
+  })
+})
+
+describe('creating a family', () => {
+  beforeEach(async () => {
+    await db.collection('family_groups').deleteMany({})
+    await db.collection('family_groups').createIndex({ tenant_id: 1 }, { unique: true })
+    await db.collection('family_groups').createIndex({ invite_code: 1 }, { unique: true })
+  })
+  const create = () =>
+    app.inject({ method: 'POST', url: '/family', payload: { name: 'The Adeyemis' } })
+
+  it('picks another invite code when the first is taken by a different family', async () => {
+    await db
+      .collection('family_groups')
+      .insertOne({ id: 'other', tenant_id: 'other', invite_code: 'AAAAAA', members: [] })
+    codes.push('AAAAAA', 'BBBBBB')
+    const res = await create()
+    expect(res.statusCode).toBe(201)
+    expect(res.json().family.inviteCode).toBe('BBBBBB')
+  })
+
+  it('refuses a second family for the same account', async () => {
+    expect((await create()).statusCode).toBe(201)
+    expect((await create()).statusCode).toBe(409)
   })
 })

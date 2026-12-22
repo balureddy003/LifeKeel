@@ -132,6 +132,7 @@ describe('POST /documents/:id/apply-policy', () => {
 
     expect(status).toBe(200)
     expect(body.applied).toEqual({
+      id: expect.stringMatching(/^pol_/),
       type: 'life',
       provider: 'Legal & General',
       coverage_amount_minor: 25_000_000,

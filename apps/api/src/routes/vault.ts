@@ -51,6 +51,7 @@ import {
   sanitizeFilename,
 } from '../documents/formats.js'
 import { deleteVaultObject, readDocumentBytes, writeVaultCiphertext } from '../documents/storage.js'
+import { inlineDisposition } from '../documents/r2.js'
 import { attemptVaultPurge, recordVaultPurge } from '../documents/vault-purge.js'
 import { commitReservation, releaseReservation, reserveUpload } from '../documents/quota.js'
 import { signatureMatchesMime } from '../extraction/file-signature.js'
@@ -279,10 +280,7 @@ export function registerVaultRoutes(
     reply.header('Cache-Control', 'private, no-store')
     reply.header('X-Content-Type-Options', 'nosniff')
     reply.header('Content-Type', String(doc['mime_type'] ?? 'application/octet-stream'))
-    reply.header(
-      'Content-Disposition',
-      `inline; filename="${String(doc['filename'] ?? 'document').replace(/"/g, '')}"`,
-    )
+    reply.header('Content-Disposition', inlineDisposition(String(doc['filename'] ?? 'document')))
     return reply.send(plaintext)
   })
 

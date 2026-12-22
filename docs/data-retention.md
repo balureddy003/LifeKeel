@@ -78,6 +78,9 @@ Each run is recorded in `job_runs` (counts only). The sweep never deletes docume
 | Engine metric events (`engine_metrics_events`: content-free counters — event kind, field class, outcome, date) | 24 months, then rolled into `metrics_daily` counts and the raw rows deleted | measuring whether extraction is getting better (intent 97) | `jobs/retention-worker.ts`, `resilience/engine-metrics.ts` |
 | Stripe webhook event ids | 400 days once completed | idempotency across Stripe's retry window, plus a year for reconciliation | `jobs/retention-worker.ts` |
 | Invitation send counter | 7 days | daily invitation limit | `jobs/retention-worker.ts` |
+| Join requests nobody answered (`family_join_requests`: name, email, password hash) | 14 days | the request stops being valid then | `jobs/retention-worker.ts`, `routes/family-join.ts` |
+| Declined join addresses (`family_join_blocks`: email, end date) | 90 days | keeps a declined person from asking again; the organizer decides, not the requester | `jobs/retention-worker.ts`, `routes/family-join.ts` |
+| Unused invitations (`family_member_invites`: email, hashed link) | 7 days | the link stops working then | `jobs/retention-worker.ts`, `routes/family-join.ts` |
 | Saved quiz answers awaiting an email link | 24 hours | completing the link | `routes/magic-link.ts` |
 | Unverified signups (`users.registration_status: pending`) and the tenant only they created | 7 days, then swept unless they ever signed in | an address someone mistyped or abandoned becomes free again | `jobs/pending-registrations.ts` |
 | Email OTP challenges (`otp_chains`) | chain lifetime (30 minutes) + 1 hour (TTL); code stored only as an HMAC | completing sign-in | `auth/otp.ts`, `erasure.ts` |

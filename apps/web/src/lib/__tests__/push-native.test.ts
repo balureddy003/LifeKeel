@@ -8,7 +8,12 @@ const credFetch = vi.fn()
 vi.mock('../http', () => ({ credFetch: (...a: unknown[]) => credFetch(...a) }))
 vi.mock('../env', () => ({ getApiBase: () => 'https://api.test' }))
 
-import { subscribeNativePush, unregisterAllPush, unsubscribeNativePush } from '../push'
+import {
+  refreshPushRegistration,
+  subscribeNativePush,
+  unregisterAllPush,
+  unsubscribeNativePush,
+} from '../push'
 import { getNativePushFailure } from '../native'
 
 type Cb = (d: { value?: string; error?: string }) => void
@@ -137,5 +142,36 @@ describe('sign-out unregistration', () => {
       expect(await subscribeNativePush()).toBe(true)
       expect(getNativePushFailure()).toBeNull()
     })
+  })
+})
+
+describe('refreshPushRegistration', () => {
+  it('re-registers a phone that is already subscribed, without changing preferences', async () => {
+    const { prefs } = fakeShell({ platform: 'android' })
+    await subscribeNativePush()
+    credFetch.mockClear()
+    await refreshPushRegistration()
+    expect(credFetch).toHaveBeenCalledTimes(1)
+    const [url, init] = credFetch.mock.calls[0] as [string, { body: string }]
+    expect(url).toBe('https://api.test/push/mobile/subscribe')
+    expect(JSON.parse(init.body)).toEqual({
+      token: 'device-token-abc',
+      platform: 'android',
+      refresh: true,
+    })
+    expect([...prefs.values()]).toContain('device-token-abc')
+  })
+
+  it('does nothing on a device that never turned notifications on', async () => {
+    fakeShell()
+    await refreshPushRegistration()
+    expect(credFetch).not.toHaveBeenCalled()
+  })
+
+  it('stays quiet when the API cannot be reached', async () => {
+    fakeShell()
+    await subscribeNativePush()
+    credFetch.mockRejectedValue(new Error('offline'))
+    await expect(refreshPushRegistration()).resolves.toBeUndefined()
   })
 })

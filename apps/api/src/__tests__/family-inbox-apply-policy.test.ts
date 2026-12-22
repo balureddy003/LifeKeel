@@ -207,6 +207,7 @@ describe('POST /inbox/:id/apply-policy', () => {
 
     expect(status).toBe(200)
     expect(body.applied).toEqual({
+      id: expect.stringMatching(/^pol_/),
       type: 'home',
       provider: 'Aviva',
       coverage_amount_minor: 30_000_000,

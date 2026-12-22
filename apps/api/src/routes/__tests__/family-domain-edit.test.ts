@@ -11,6 +11,7 @@ let mongod: MongoMemoryServer
 let client: MongoClient
 let db: Db
 let app: FastifyInstance
+let user = 'user-sam'
 let roles = ['admin']
 
 beforeAll(async () => {
@@ -22,7 +23,7 @@ beforeAll(async () => {
   app.addHook('onRequest', async (request) => {
     ;(request as unknown as Record<string, unknown>)['authContext'] = {
       tenant_id: TENANT,
-      user_id: 'user-sam',
+      user_id: user,
       roles,
     }
   })
@@ -35,13 +36,14 @@ afterAll(async () => {
   await mongod.stop()
 })
 beforeEach(async () => {
+  user = 'user-sam'
   roles = ['admin']
   for (const c of await db.listCollections().toArray()) await db.collection(c.name).deleteMany({})
   await db.collection('family_groups').insertOne({
     tenant_id: TENANT,
     members: [
       { id: 'sam', user_id: 'user-sam', name: 'Sam', role: 'organizer', status: 'active' },
-      { id: 'alex', name: 'Alex', role: 'adult', status: 'active' },
+      { id: 'alex', user_id: 'user-alex', name: 'Alex', role: 'adult', status: 'active' },
     ],
   })
 })
@@ -104,6 +106,7 @@ describe('editing a stored record', () => {
   it('needs a household editor, and 404s for a record that is not there or is read from elsewhere', async () => {
     const id = await add({ reg: 'AB12 CDE' })
     expect((await edit('dr_missing', { values: { reg: 'X' } })).statusCode).toBe(404)
+    user = 'user-alex'
     roles = ['member']
     expect(
       (await edit(id, { values: { reg: 'AB12 CDE', mot_due: '2027-01-01' } })).statusCode,

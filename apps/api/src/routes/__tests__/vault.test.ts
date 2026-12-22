@@ -65,8 +65,12 @@ let familyMembers: Array<{ id: string; role: string; status: string }> = [
   { id: CHILD_ID, role: 'child', status: 'active' },
 ]
 
+/** The rows of the database the last app was built on. */
+let storedDocuments: Record<string, unknown>[] = []
+
 function makeDb() {
   const documents: Record<string, unknown>[] = []
+  storedDocuments = documents
   const documentsCol = {
     insertOne: async (doc: Record<string, unknown>) => {
       documents.push(doc)
@@ -249,6 +253,26 @@ describe('Digital Estate Vault', () => {
     expect(Buffer.compare(fileRes.rawPayload, plaintext)).toBe(0)
     expect(fileRes.headers['cache-control']).toBe('private, no-store')
   })
+
+  it.each(['வில்.pdf', '遺言書 "final"\r\nX-Evil: 1.pdf', 'cut \ud83d.pdf'])(
+    'downloads a file whatever its name: %j',
+    async (filename) => {
+      const app = await buildApp(ADULT_ID)
+      const { body, boundary } = multipartPayload('will.pdf', Buffer.from('%PDF-1.4 named'))
+      const up = await app.inject({
+        method: 'POST',
+        url: '/vault/documents/upload',
+        headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: body,
+      })
+      const { id } = up.json()
+      storedDocuments.find((d) => d['id'] === id)!['filename'] = filename
+      const res = await app.inject({ method: 'GET', url: `/vault/documents/${id}/file` })
+      expect(res.statusCode).toBe(200)
+      expect(res.headers['content-disposition']).toMatch(/^inline; filename="/)
+      expect(res.headers['x-evil']).toBeUndefined()
+    },
+  )
 
   it('a child cannot download a vault file', async () => {
     const app = await buildApp(ADULT_ID)

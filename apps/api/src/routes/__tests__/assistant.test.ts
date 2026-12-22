@@ -64,6 +64,8 @@ function getPath(doc: Record<string, unknown>, path: string): unknown {
 }
 function matchesFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([key, cond]) => {
+    if (key === '$nor')
+      return !(cond as Record<string, unknown>[]).some((c) => matchesFilter(doc, c))
     if (key === '$or')
       return (cond as Record<string, unknown>[]).some((sub) => matchesFilter(doc, sub))
     if (cond && typeof cond === 'object' && '$in' in (cond as Record<string, unknown>)) {

@@ -123,7 +123,14 @@ const isNotFound = (err: unknown): boolean => {
 /** RFC 5987 attachment disposition: never trust the stored filename in a header. */
 export function attachmentDisposition(filename: string): string {
   const ascii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_')
-  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+  // Through a buffer: encodeURIComponent throws on a name cut in half inside an emoji.
+  const wellFormed = Buffer.from(filename, 'utf8').toString('utf8')
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(wellFormed)}`
+}
+
+/** The same header for a file the browser may show in place. */
+export function inlineDisposition(filename: string): string {
+  return attachmentDisposition(filename).replace(/^attachment/, 'inline')
 }
 
 class S3ObjectStore implements ObjectStore {

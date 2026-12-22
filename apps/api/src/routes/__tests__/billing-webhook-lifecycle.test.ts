@@ -94,7 +94,12 @@ describe('Stripe subscription lifecycle sync', () => {
       status: 'active',
       stripe_customer_id: 'cus_lifecycle',
       stripe_subscription_id: 'sub_lifecycle',
-      billing: { credits_balance: 10, credits_included: 50, credits_used_this_period: 0, currency: 'GBP' },
+      billing: {
+        credits_balance: 10,
+        credits_included: 50,
+        credits_used_this_period: 0,
+        currency: 'GBP',
+      },
       ...overrides,
     })
   }
@@ -122,15 +127,16 @@ describe('Stripe subscription lifecycle sync', () => {
 
   it('customer.subscription.deleted resolves the tenant via subscription metadata when the stored id is missing', async () => {
     await seedSubscriber()
-    await db.collection('tenants').updateOne(
-      { tenant_id: TENANT_ID },
-      { $unset: { stripe_subscription_id: '' } },
-    )
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: TENANT_ID }, { $unset: { stripe_subscription_id: '' } })
 
     const res = await postEvent(app, {
       id: 'evt_sub_deleted_meta',
       type: 'customer.subscription.deleted',
-      data: { object: { id: 'sub_lifecycle', status: 'canceled', metadata: { tenant_id: TENANT_ID } } },
+      data: {
+        object: { id: 'sub_lifecycle', status: 'canceled', metadata: { tenant_id: TENANT_ID } },
+      },
     })
     expect(res.statusCode).toBe(200)
 
@@ -153,12 +159,29 @@ describe('Stripe subscription lifecycle sync', () => {
     expect(tenant?.['billing']?.['payment_failed_at']).toBeInstanceOf(Date)
   })
 
+  it('starts a new grace period instead of reusing the date of an old failure', async () => {
+    const old = new Date('2026-01-01T00:00:00Z')
+    await seedSubscriber({ billing: { payment_failed_at: old } })
+    const failedAt = async (id: string) => {
+      await postEvent(app, {
+        id,
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_lifecycle', status: 'past_due', metadata: {} } },
+      })
+      const tenant = await db.collection('tenants').findOne({ tenant_id: TENANT_ID })
+      return tenant?.['billing']?.['payment_failed_at'] as Date
+    }
+    const first = await failedAt('evt_grace_1')
+    expect(first.getTime()).toBeGreaterThan(old.getTime())
+    // Later events in the same failure keep the first date.
+    expect(await failedAt('evt_grace_2')).toEqual(first)
+  })
+
   it('customer.subscription.updated recovers a past_due tenant back to active', async () => {
     await seedSubscriber({ status: 'past_due' })
-    await db.collection('tenants').updateOne(
-      { tenant_id: TENANT_ID },
-      { $set: { 'billing.payment_failed_at': new Date() } },
-    )
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: TENANT_ID }, { $set: { 'billing.payment_failed_at': new Date() } })
 
     const res = await postEvent(app, {
       id: 'evt_sub_recovered',
@@ -176,10 +199,9 @@ describe('Stripe subscription lifecycle sync', () => {
     // Tenant holds 80 credits (50 plan grant + a 30-credit pack); a renewal
     // must not wipe the paid-for pack balance.
     await seedSubscriber()
-    await db.collection('tenants').updateOne(
-      { tenant_id: TENANT_ID },
-      { $set: { 'billing.credits_balance': 80 } },
-    )
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: TENANT_ID }, { $set: { 'billing.credits_balance': 80 } })
 
     const res = await postEvent(app, {
       id: 'evt_invoice_cycle',
@@ -198,7 +220,8 @@ describe('Stripe subscription lifecycle sync', () => {
     expect(tenant?.['billing']?.['credits_balance']).toBe(80)
     // The balance didn't move, so no ledger entry is written — a zero or
     // nominal-grant entry would false-flag the daily ledger reconciliation.
-    const ledger = await db.collection('credit_ledger')
+    const ledger = await db
+      .collection('credit_ledger')
       .find({ tenant_id: TENANT_ID, type: 'plan_grant' })
       .toArray()
     expect(ledger).toHaveLength(0)
@@ -206,10 +229,9 @@ describe('Stripe subscription lifecycle sync', () => {
 
   it('invoice.payment_succeeded tops a depleted balance back up to the plan amount', async () => {
     await seedSubscriber()
-    await db.collection('tenants').updateOne(
-      { tenant_id: TENANT_ID },
-      { $set: { 'billing.credits_balance': 3 } },
-    )
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: TENANT_ID }, { $set: { 'billing.credits_balance': 3 } })
 
     const res = await postEvent(app, {
       id: 'evt_invoice_cycle_topup',
@@ -226,7 +248,8 @@ describe('Stripe subscription lifecycle sync', () => {
 
     const tenant = await db.collection('tenants').findOne({ tenant_id: TENANT_ID })
     expect(tenant?.['billing']?.['credits_balance']).toBe(50)
-    const ledger = await db.collection('credit_ledger')
+    const ledger = await db
+      .collection('credit_ledger')
       .findOne({ tenant_id: TENANT_ID, type: 'plan_grant' })
     expect(ledger?.['amount']).toBe(47)
   })
@@ -279,7 +302,12 @@ describe('Stripe subscription lifecycle sync', () => {
       tenant_id: TENANT_ID,
       plan: 'free',
       status: 'active',
-      billing: { credits_balance: 20, credits_included: 10, credits_used_this_period: 0, currency: 'GBP' },
+      billing: {
+        credits_balance: 20,
+        credits_included: 10,
+        credits_used_this_period: 0,
+        currency: 'GBP',
+      },
     })
 
     const res = await postEvent(app, {
@@ -301,9 +329,134 @@ describe('Stripe subscription lifecycle sync', () => {
     expect(tenant?.['stripe_subscription_id']).toBe('sub_new')
     expect(tenant?.['billing']?.['credits_balance']).toBe(50)
 
-    const ledger = await db.collection('credit_ledger')
+    const ledger = await db
+      .collection('credit_ledger')
       .findOne({ tenant_id: TENANT_ID, type: 'plan_grant' })
     // Delta semantics: 20 → 50 moved the balance by 30, not the nominal 50.
     expect(ledger?.['amount']).toBe(30)
+  })
+
+  const DAY = 86_400_000
+  const getTenant = () => db.collection('tenants').findOne({ tenant_id: TENANT_ID })
+  const event = (type: string, object: Record<string, unknown>) =>
+    postEvent(app, { id: `evt_${crypto.randomUUID()}`, type, data: { object } })
+
+  it("an old subscription's events do not touch a household that has a newer one", async () => {
+    await seedSubscriber({ stripe_subscription_id: 'sub_new' })
+    const old = { id: 'sub_old', customer: 'cus_lifecycle', metadata: { tenant_id: TENANT_ID } }
+    await event('customer.subscription.updated', { ...old, status: 'unpaid' })
+    await event('customer.subscription.deleted', { ...old, status: 'canceled' })
+    await event('invoice.payment_failed', {
+      id: 'in_old',
+      customer: 'cus_lifecycle',
+      billing_reason: 'subscription_cycle',
+      parent: { subscription_details: { subscription: 'sub_old' } },
+    })
+
+    const tenant = await getTenant()
+    expect(tenant?.['plan']).toBe('starter')
+    expect(tenant?.['status']).toBe('active')
+    expect(tenant?.['stripe_subscription_id']).toBe('sub_new')
+  })
+
+  it('a late "updated" after the subscription ended does not give the plan back', async () => {
+    await seedSubscriber()
+    const sub = { id: 'sub_lifecycle', metadata: { tenant_id: TENANT_ID, plan: 'starter' } }
+    await event('customer.subscription.deleted', { ...sub, status: 'canceled' })
+    await event('customer.subscription.updated', { ...sub, status: 'active' })
+    expect((await getTenant())?.['plan']).toBe('free')
+  })
+
+  it('an unpaid or incomplete subscription does not grant its plan', async () => {
+    await seedSubscriber({ plan: 'free' })
+    for (const status of ['past_due', 'incomplete', 'canceled']) {
+      await event('customer.subscription.updated', {
+        id: 'sub_lifecycle',
+        status,
+        metadata: { plan: 'starter' },
+      })
+      expect((await getTenant())?.['plan'], status).toBe('free')
+    }
+  })
+
+  it('stores the ids when the checkout event was lost', async () => {
+    await seedSubscriber({ plan: 'free' })
+    await db
+      .collection('tenants')
+      .updateOne(
+        { tenant_id: TENANT_ID },
+        { $unset: { stripe_subscription_id: '', stripe_customer_id: '' } },
+      )
+    await event('customer.subscription.updated', {
+      id: 'sub_found',
+      customer: 'cus_found',
+      status: 'active',
+      metadata: { tenant_id: TENANT_ID, plan: 'starter' },
+    })
+    expect(await getTenant()).toMatchObject({
+      plan: 'starter',
+      stripe_subscription_id: 'sub_found',
+      stripe_customer_id: 'cus_found',
+    })
+  })
+
+  it('a payment event does not lift a suspension made by an operator', async () => {
+    await seedSubscriber({ status: 'suspended', suspended_at: new Date() })
+    const invoice = {
+      id: 'in_1',
+      customer: 'cus_lifecycle',
+      billing_reason: 'subscription_cycle',
+    }
+    await event('invoice.payment_succeeded', invoice)
+    expect((await getTenant())?.['status']).toBe('suspended')
+    await event('invoice.payment_failed', invoice)
+    expect((await getTenant())?.['status']).toBe('suspended')
+    await event('checkout.session.completed', {
+      customer: 'cus_lifecycle',
+      subscription: 'sub_lifecycle',
+      metadata: { tenant_id: TENANT_ID, plan: 'starter' },
+    })
+    expect((await getTenant())?.['status']).toBe('suspended')
+    await event('customer.subscription.deleted', { id: 'sub_lifecycle', status: 'canceled' })
+    expect((await getTenant())?.['status']).toBe('suspended')
+  })
+
+  it('paying the overdue bill restores the status and the plan the family pays for', async () => {
+    await seedSubscriber({ status: 'suspended', plan: 'free' })
+    await event('invoice.payment_succeeded', {
+      id: 'in_paid',
+      customer: 'cus_lifecycle',
+      billing_reason: 'subscription_cycle',
+      parent: {
+        subscription_details: { subscription: 'sub_lifecycle', metadata: { plan: 'starter' } },
+      },
+    })
+    const tenant = await getTenant()
+    expect(tenant?.['status']).toBe('active')
+    expect(tenant?.['plan']).toBe('starter')
+  })
+
+  it('a retried payment that fails again does not restart the grace period', async () => {
+    const first = new Date(Date.now() - 6 * DAY)
+    await seedSubscriber({
+      status: 'past_due',
+      billing: { credits_balance: 10, currency: 'GBP', payment_failed_at: first },
+    })
+    await event('invoice.payment_failed', {
+      id: 'in_retry',
+      customer: 'cus_lifecycle',
+      billing_reason: 'subscription_cycle',
+    })
+    expect((await getTenant())?.['billing']?.['payment_failed_at']).toEqual(first)
+  })
+
+  it('an invoice without a customer matches no household', async () => {
+    await seedSubscriber({ stripe_customer_id: null })
+    await event('invoice.payment_failed', {
+      id: 'in_none',
+      customer: null,
+      billing_reason: 'subscription_cycle',
+    })
+    expect((await getTenant())?.['status']).toBe('active')
   })
 })

@@ -8,6 +8,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Users, WifiOff, Siren, Bot, Fingerprint } from 'lucide-react'
 import { useNetworkStatus } from '@/lib/useNetworkStatus'
 import { useAuth } from '@/lib/auth-context'
+import { refreshPushRegistration } from '@/lib/push'
 import { useMode } from '@/lib/mode-context'
 import { useAppStore } from '@/lib/store'
 import { MeshGradient, Skeleton, SkeletonCard } from './Glass'
@@ -525,6 +526,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { config, emergencyActive, activateEmergency, deactivateEmergency, setMode } = useMode()
   const router = useRouter()
   const setInboxUnreadCount = useAppStore((s) => s.setInboxUnreadCount)
+
+  const signedInAs = isAuthenticated ? user?.id : undefined
+  useEffect(() => {
+    if (signedInAs) void refreshPushRegistration()
+  }, [signedInAs])
 
   // First-run mode suggestion: an invited member who accepted as role
   // 'child' was previously landing in organizer mode — the mode switcher

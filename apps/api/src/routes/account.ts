@@ -48,6 +48,7 @@ import {
   isFamilyAdult,
   isFamilyOrganizer,
   isHouseholdEditor,
+  mayDeleteHousehold,
 } from '../family/family-permissions.js'
 import { decryptEnveloped } from '../crypto/envelope.js'
 import {
@@ -379,11 +380,11 @@ export function registerAccountRoutes(app: FastifyInstance, db: Db): void {
     }
 
     // Deleting the household erases every member's data, so it is the
-    // household editors' decision, not any signed-in member's.
-    if (!(await isHouseholdEditor(db, tenant_id, user_id, request.authContext.roles))) {
+    // decision of the person who set it up, not of anyone allowed to edit.
+    if (!(await mayDeleteHousehold(db, tenant_id, user_id, request.authContext.roles))) {
       return reply.status(403).send({
         error:
-          'Only the household organizer can delete the household. Ask them to remove you from the family, which ends your access.',
+          'Only the person who set up the household can delete it. You can leave the family instead, which ends your access.',
       })
     }
 

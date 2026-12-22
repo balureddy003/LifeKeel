@@ -30,9 +30,11 @@ vi.mock('@lifekeel/platform', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@lifekeel/platform')>()
   return {
     ...actual,
-    ApprovalSignalHealthMonitor: vi.fn().mockImplementation(function ApprovalSignalHealthMonitorMock() {
-      return { shouldPauseLearning: vi.fn(async () => false) }
-    }),
+    ApprovalSignalHealthMonitor: vi
+      .fn()
+      .mockImplementation(function ApprovalSignalHealthMonitorMock() {
+        return { shouldPauseLearning: vi.fn(async () => false) }
+      }),
   }
 })
 
@@ -52,18 +54,26 @@ vi.mock('../../db.js', () => ({
 function makeInsightsCol(insight: Record<string, unknown>) {
   let state = insight['state']
   return {
-    findOneAndUpdate: vi.fn(async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-      if (filter['id'] !== insight['id'] || filter['tenant_id'] !== insight['tenant_id']) return null
-      if (filter['state'] !== undefined && filter['state'] !== state) return null
-      const set = (update['$set'] as Record<string, unknown>) ?? {}
-      state = set['state'] ?? state
-      return { ...insight, ...set, state }
-    }),
+    findOneAndUpdate: vi.fn(
+      async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        if (filter['id'] !== insight['id'] || filter['tenant_id'] !== insight['tenant_id'])
+          return null
+        const wanted = filter['state'] as string | { $in: string[] } | undefined
+        if (typeof wanted === 'string' && wanted !== state) return null
+        if (typeof wanted === 'object' && !wanted.$in.includes(state as string)) return null
+        const set = (update['$set'] as Record<string, unknown>) ?? {}
+        state = set['state'] ?? state
+        return { ...insight, ...set, state }
+      },
+    ),
   }
 }
 
 function makeDb() {
-  const insightsColRaw = { countDocuments: vi.fn(async () => 0), find: () => ({ toArray: async () => [] }) }
+  const insightsColRaw = {
+    countDocuments: vi.fn(async () => 0),
+    find: () => ({ toArray: async () => [] }),
+  }
   // Trust-scope increments (workflow_id ?? detector_id) upsert into
   // tenant_settings on every approval now — the fake needs updateOne.
   const tenantSettingsCol = { findOne: vi.fn(async () => null), updateOne: vi.fn(async () => ({})) }
@@ -72,11 +82,20 @@ function makeDb() {
   return {
     collection: (name: string) => {
       switch (name) {
-        case 'insights': return insightsColRaw
-        case 'tenant_settings': return tenantSettingsCol
-        case 'tenants': return tenantsCol
-        case 'verified_moments': return verifiedMomentsCol
-        default: return { findOne: vi.fn(async () => null), updateOne: vi.fn(async () => ({})), insertOne: vi.fn(async () => ({})) }
+        case 'insights':
+          return insightsColRaw
+        case 'tenant_settings':
+          return tenantSettingsCol
+        case 'tenants':
+          return tenantsCol
+        case 'verified_moments':
+          return verifiedMomentsCol
+        default:
+          return {
+            findOne: vi.fn(async () => null),
+            updateOne: vi.fn(async () => ({})),
+            insertOne: vi.fn(async () => ({})),
+          }
       }
     },
   } as any
@@ -114,13 +133,19 @@ describe('POST /insights/:id/approve', () => {
 
   it('with no configured executor (db-less deployment), completes immediately — matches prior behavior', async () => {
     const { app, col } = await buildApp({ ...BASE_INSIGHT })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
 
     expect(res.statusCode).toBe(200)
     expect(res.json().insight.state).toBe('completed')
     // Two atomic transitions: identified -> approved -> completed.
     expect(col.findOneAndUpdate).toHaveBeenCalledTimes(2)
-    expect(col.findOneAndUpdate.mock.calls[0]![0]).toMatchObject({ state: 'identified' })
+    expect(col.findOneAndUpdate.mock.calls[0]![0]).toMatchObject({
+      state: { $in: ['identified', 'sent'] },
+    })
     expect(col.findOneAndUpdate.mock.calls[0]![1].$set).toMatchObject({ state: 'approved' })
     expect(col.findOneAndUpdate.mock.calls[1]![0]).toMatchObject({ state: 'approved' })
     expect(col.findOneAndUpdate.mock.calls[1]![1].$set).toMatchObject({ state: 'completed' })
@@ -130,10 +155,16 @@ describe('POST /insights/:id/approve', () => {
     executeMock.mockResolvedValue({
       insight_id: INSIGHT_ID,
       receipts: [{ id: 'r1', outcome: 'executed' }],
-      succeeded: 1, failed: 0, skipped: 0,
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
     })
     const { app } = await buildApp({ ...BASE_INSIGHT }, { withDb: true })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
 
     expect(res.statusCode).toBe(200)
     const body = res.json()
@@ -144,11 +175,19 @@ describe('POST /insights/:id/approve', () => {
   it('a failing action flips approved -> execution_failed instead of silently completing', async () => {
     executeMock.mockResolvedValue({
       insight_id: INSIGHT_ID,
-      receipts: [{ id: 'r1', outcome: 'execution_failed', outcome_reason: 'SendGrid not connected' }],
-      succeeded: 0, failed: 1, skipped: 0,
+      receipts: [
+        { id: 'r1', outcome: 'execution_failed', outcome_reason: 'SendGrid not connected' },
+      ],
+      succeeded: 0,
+      failed: 1,
+      skipped: 0,
     })
     const { app } = await buildApp({ ...BASE_INSIGHT }, { withDb: true })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
 
     expect(res.statusCode).toBe(200)
     const body = res.json()
@@ -159,7 +198,11 @@ describe('POST /insights/:id/approve', () => {
   it('the executor throwing entirely also lands in execution_failed, not completed', async () => {
     executeMock.mockRejectedValue(new Error('boom'))
     const { app } = await buildApp({ ...BASE_INSIGHT }, { withDb: true })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
 
     expect(res.statusCode).toBe(200)
     expect(res.json().insight.state).toBe('execution_failed')
@@ -167,7 +210,11 @@ describe('POST /insights/:id/approve', () => {
 
   it('attributes the approval to the approving user (approved_by / approved_at)', async () => {
     const { app, col } = await buildApp({ ...BASE_INSIGHT })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
 
     expect(res.statusCode).toBe(200)
     const approveSet = col.findOneAndUpdate.mock.calls[0]![1].$set as Record<string, unknown>
@@ -175,9 +222,21 @@ describe('POST /insights/:id/approve', () => {
     expect(approveSet['approved_at']).toBeInstanceOf(Date)
   })
 
-  it('returns 404 when the insight is not in identified state', async () => {
+  it('approves an insight a notification already went out for', async () => {
+    // Delivery moves an insight to 'sent', which used to make it unapprovable.
+    const { app } = await buildApp({ ...BASE_INSIGHT, state: 'sent' })
+    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve` })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().insight.state).toBe('completed')
+  })
+
+  it('returns 404 when the insight is no longer open', async () => {
     const { app } = await buildApp({ ...BASE_INSIGHT, state: 'completed' })
-    const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/approve`, payload: {} })
+    const res = await app.inject({
+      method: 'POST',
+      url: `/insights/${INSIGHT_ID}/approve`,
+      payload: {},
+    })
     expect(res.statusCode).toBe(404)
   })
 })
@@ -197,9 +256,14 @@ describe('POST /insights/:id/retry-execution', () => {
     executeMock.mockResolvedValue({
       insight_id: INSIGHT_ID,
       receipts: [{ id: 'r1', outcome: 'executed' }],
-      succeeded: 1, failed: 0, skipped: 0,
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
     })
-    const { app, col } = await buildApp({ ...BASE_INSIGHT, state: 'execution_failed' }, { withDb: true })
+    const { app, col } = await buildApp(
+      { ...BASE_INSIGHT, state: 'execution_failed' },
+      { withDb: true },
+    )
     const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/retry-execution` })
 
     expect(res.statusCode).toBe(200)
@@ -218,7 +282,9 @@ describe('POST /insights/:id/retry-execution', () => {
     executeMock.mockResolvedValue({
       insight_id: INSIGHT_ID,
       receipts: [{ id: 'r1', outcome: 'execution_ambiguous' }],
-      succeeded: 0, failed: 1, skipped: 0,
+      succeeded: 0,
+      failed: 1,
+      skipped: 0,
     })
     const { app } = await buildApp({ ...BASE_INSIGHT, state: 'execution_failed' }, { withDb: true })
     const res = await app.inject({ method: 'POST', url: `/insights/${INSIGHT_ID}/retry-execution` })

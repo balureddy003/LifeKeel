@@ -27,7 +27,9 @@ if [ -z "${SMOKE_IMAGE:-}" ]; then
 fi
 
 # Names the deploy workflow passes as KEY=${{ ... }} (everything under env_vars: up to secrets:).
-mapfile -t DEPLOY_VARS < <(awk '/env_vars: \|/{f=1;next} /secrets: \|/{f=0} f && /=\$\{\{/{sub(/^[ \t]+/,""); sub(/=.*/,""); print}' "$WORKFLOW")
+# (A read loop, not mapfile: macOS ships bash 3.2.)
+DEPLOY_VARS=()
+while IFS= read -r name; do DEPLOY_VARS+=("$name"); done < <(awk '/env_vars: \|/{f=1;next} /secrets: \|/{f=0} f && /=\$\{\{/{sub(/^[ \t]+/,""); sub(/=.*/,""); print}' "$WORKFLOW")
 [ "${#DEPLOY_VARS[@]}" -gt 0 ] || { echo "found no \${{ }} variables in $WORKFLOW: parser out of date?" >&2; exit 2; }
 
 env_args=(NODE_ENV=production LIFEKEEL_DEPLOYMENT_MODE=cloud LOG_LEVEL=info PORT="$PORT"
@@ -44,6 +46,8 @@ env_args+=(METRICS_SCRAPE_TOKEN="smoke-metrics-scrape-token-0123456789"
   OTP_PEPPER="smoke-otp-pepper-smoke-otp-pepper-0123456789"
   SENDGRID_API_KEY="SG.smoke-not-a-real-key"
   LIFEKEEL_APP_HOSTS="app.lifekeel.co.uk,app.lifekeel.si")
+# Dev-only: a local .env may set it, and the API rightly refuses it in production.
+env_args+=("MAILPIT_URL=")
 echo "Booting with ${#DEPLOY_VARS[@]} deploy-style EMPTY variables: ${DEPLOY_VARS[*]}"
 
 if [ -n "${SMOKE_IMAGE:-}" ]; then

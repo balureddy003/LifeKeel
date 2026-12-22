@@ -30,6 +30,7 @@ import { computeReadiness, type ReadinessComponentKey } from '../readiness/score
 import { buildEstateSignal, type EstateSignalData } from '../legacy/estate-signal.js'
 import { FinancialProfileSchema, type FinancialProfile } from './family-financial-profile.js'
 import { buildDedupeKey, emitReadinessEvent } from '../feed/emit.js'
+import { insightVisibilityFor } from '../family/insight-visibility.js'
 
 const HISTORY_COLLECTION = 'family_readiness_history'
 const HISTORY_LIMIT = 90
@@ -129,6 +130,7 @@ export function registerFamilyReadinessRoutes(app: FastifyInstance, db: Db): voi
           tenant_id,
           detector_id: { $in: [...FAMILY_DETECTORS] },
           state: { $in: [...OPEN_INSIGHT_STATES] },
+          ...(await insightVisibilityFor(db, tenant_id, user_id)),
         },
         { projection: { _id: 0, id: 1, detector_id: 1, rule_id: 1, hypothesis: 1, confidence: 1 } },
       )

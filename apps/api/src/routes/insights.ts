@@ -17,11 +17,16 @@
  * POST /insights/:id/review-discard  — organizer override: discard the held insight
  */
 
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { Db } from 'mongodb'
 import type { Engine, FeatureHashScorer, TenantLevelScorer, RecentInsight } from '@lifekeel/engine'
 import type { ActionReceipt } from '@lifekeel/workflows'
-import { ApprovalSignalHealthMonitor, createLogger, FreeTierPolicy } from '@lifekeel/platform'
+import {
+  ApprovalSignalHealthMonitor,
+  canPerform,
+  createLogger,
+  FreeTierPolicy,
+} from '@lifekeel/platform'
 import { taskLlm } from '../ai/task-gateway.js'
 import { getInsightsCollection, getReceiptsCollection } from '../db.js'
 import { getAuditLogger, type AuditAction } from '../audit/audit-log.js'
@@ -33,7 +38,9 @@ import { isOriginAllowedForCookieAuth } from '../auth/session-cookie.js'
 import { recordMomentDecision } from '../verified-moments.js'
 import { generateDraft } from '../insights/generate-draft.js'
 import { extractDraftProvenance } from '../insights/draft-provenance.js'
-import { isFamilyOrganizer, memberMatchesUser } from '../family/family-permissions.js'
+import { isFamilyOrganizer } from '../family/family-permissions.js'
+import { HOUSEHOLD_VISIBLE_INSIGHTS, insightVisibilityFor } from '../family/insight-visibility.js'
+import { secretMatches } from '../security/secrets.js'
 import { listInsightAttributions, recordInsightAction } from '../insights/insight-attribution.js'
 import {
   consolidateInsights,
@@ -110,6 +117,10 @@ export async function registerInsightRoutes(
   // insight.prepare drafts under draft.outreach.v1 (intent 01) — governed
   // per-tenant fn built inside the handler where tenant_id is known.
 
+  /** Drops insights private to another adult. Every read and decision applies it. */
+  const visibleTo = (request: FastifyRequest) =>
+    insightVisibilityFor(db, request.authContext.tenant_id, request.authContext.user_id)
+
   interface DecisionContext {
     id: string
     tenantId: string
@@ -170,20 +181,7 @@ export async function registerInsightRoutes(
       detectors?: string
     }
 
-    const filter: Record<string, unknown> = { tenant_id }
-    // Intent 82 / PRD-234: member-scoped private insights (a nomination
-    // naming an ex-partner) are visible only to the roster member they
-    // name — the default lists hide them from every other viewer.
-    const __roster = db ? await db.collection('family_groups').findOne({ tenant_id }) : null
-    const __callerMember = (
-      (__roster?.['members'] as Array<{ id: string; user_id?: string }> | undefined) ?? []
-    ).find((m) => memberMatchesUser(m, request.authContext.user_id))
-    filter['$nor'] = [
-      {
-        'feature_snapshot.member_private': true,
-        'feature_snapshot.member_id': { $ne: __callerMember?.id ?? '' },
-      },
-    ]
+    const filter: Record<string, unknown> = { tenant_id, ...(await visibleTo(request)) }
     if (query.category) filter['category'] = query.category
     if (query.urgency) filter['urgency'] = query.urgency
     if (query.state) filter['state'] = query.state
@@ -276,20 +274,7 @@ export async function registerInsightRoutes(
       goal_id?: string
     }
 
-    const filter: Record<string, unknown> = { tenant_id }
-    // Intent 82 / PRD-234: member-scoped private insights (a nomination
-    // naming an ex-partner) are visible only to the roster member they
-    // name — the default lists hide them from every other viewer.
-    const __roster = db ? await db.collection('family_groups').findOne({ tenant_id }) : null
-    const __callerMember = (
-      (__roster?.['members'] as Array<{ id: string; user_id?: string }> | undefined) ?? []
-    ).find((m) => memberMatchesUser(m, request.authContext.user_id))
-    filter['$nor'] = [
-      {
-        'feature_snapshot.member_private': true,
-        'feature_snapshot.member_id': { $ne: __callerMember?.id ?? '' },
-      },
-    ]
+    const filter: Record<string, unknown> = { tenant_id, ...(await visibleTo(request)) }
     if (query.category) filter['category'] = query.category
     if (query.urgency) filter['urgency'] = query.urgency
     if (query.state) filter['state'] = query.state
@@ -371,7 +356,11 @@ export async function registerInsightRoutes(
     const { entityKey } = request.params
     const query = request.query as { state?: string; limit?: string }
 
-    const filter: Record<string, unknown> = { tenant_id, entity_key: entityKey }
+    const filter: Record<string, unknown> = {
+      tenant_id,
+      entity_key: entityKey,
+      ...(await visibleTo(request)),
+    }
     if (query.state) filter['state'] = query.state
 
     const limit = boundedQueryInt(query.limit, { fallback: 50, min: 1, max: 200 })
@@ -412,7 +401,7 @@ export async function registerInsightRoutes(
 
     try {
       const col = await getInsightsCollection()
-      const insight = await col.findOne({ id, tenant_id }) // tenant_id guard
+      const insight = await col.findOne({ id, tenant_id, ...(await visibleTo(request)) })
 
       if (!insight) return reply.status(404).send({ error: 'Insight not found' })
       return insight
@@ -438,7 +427,7 @@ export async function registerInsightRoutes(
 
     try {
       const col = await getInsightsCollection()
-      const insight = await col.findOne({ id, tenant_id }) // tenant_id guard
+      const insight = await col.findOne({ id, tenant_id, ...(await visibleTo(request)) })
       if (!insight) return reply.status(404).send({ error: 'Insight not found' })
 
       const tenantSettings = db
@@ -475,7 +464,7 @@ export async function registerInsightRoutes(
     try {
       const col = await getInsightsCollection()
       const insight = await col.findOne(
-        { id: request.params.id, tenant_id },
+        { id: request.params.id, tenant_id, ...(await visibleTo(request)) },
         { projection: { id: 1, evidence_trail: 1, judge_verdict: 1 } },
       )
       if (!insight) return reply.status(404).send({ error: 'Move not found' })
@@ -502,7 +491,10 @@ export async function registerInsightRoutes(
 
     try {
       const col = await getInsightsCollection()
-      const insight = await col.findOne({ id, tenant_id }, { projection: { id: 1 } })
+      const insight = await col.findOne(
+        { id, tenant_id, ...(await visibleTo(request)) },
+        { projection: { id: 1 } },
+      )
       if (!insight) return reply.status(404).send({ error: 'Insight not found' })
     } catch (err) {
       log.warn({ err, id }, 'GET /insights/:id/explain failed')
@@ -575,7 +567,14 @@ export async function registerInsightRoutes(
       // 'execution_failed' so state always reflects whether the side
       // effect actually happened, not just whether a human clicked approve.
       const result = await col.findOneAndUpdate(
-        { id, tenant_id, state: 'identified' },
+        // 'sent' is an open insight a notification already went out for. It is
+        // the usual state by the time someone taps Approve.
+        {
+          id,
+          tenant_id,
+          state: { $in: ['identified', 'sent'] },
+          ...(await insightVisibilityFor(db, tenant_id, ctx.userId)),
+        },
         {
           $set: {
             state: 'approved',
@@ -588,7 +587,7 @@ export async function registerInsightRoutes(
       )
 
       if (!result) {
-        return { code: 404, body: { error: 'Insight not found or not in identified state' } }
+        return { code: 404, body: { error: 'Insight not found or already actioned' } }
       }
 
       // Insight→action attribution: approving IS the action — attribute
@@ -863,6 +862,7 @@ export async function registerInsightRoutes(
         {
           id,
           tenant_id,
+          ...(await visibleTo(request)),
           $or: [
             { state: 'execution_failed' },
             // A crash between the approve transition and the outcome
@@ -946,7 +946,12 @@ export async function registerInsightRoutes(
       }
       const col = await getInsightsCollection()
       const result = await col.findOneAndUpdate(
-        { id, tenant_id, state: { $in: ['identified', 'sent'] } },
+        {
+          id,
+          tenant_id,
+          state: { $in: ['identified', 'sent'] },
+          ...(await insightVisibilityFor(db, tenant_id, ctx.userId)),
+        },
         {
           $set: {
             state: 'dismissed',
@@ -1143,7 +1148,11 @@ export async function registerInsightRoutes(
       if (!decoded) return reply.status(410).type('text/html').send(expiredPage)
       const col = await getInsightsCollection()
       const insight = await col.findOne(
-        { id: decoded.insight_id, tenant_id: decoded.tenant_id },
+        {
+          id: decoded.insight_id,
+          tenant_id: decoded.tenant_id,
+          ...HOUSEHOLD_VISIBLE_INSIGHTS,
+        },
         { projection: { hypothesis: 1, reasoning: 1, state: 1, actions: 1, action_intents: 1 } },
       )
       if (!insight)
@@ -1189,6 +1198,10 @@ export async function registerInsightRoutes(
       }
 
       const verb = approve ? 'Approve' : 'Dismiss'
+      // Helmet's default no-referrer makes browsers send `Origin: null` with the
+      // form below, which the POST's origin check rejects. same-origin keeps the
+      // token out of any cross-site Referer and lets the form through.
+      reply.header('Referrer-Policy', 'same-origin')
       return reply.type('text/html').send(
         linkPage(
           `${verb} insight`,
@@ -1204,48 +1217,94 @@ export async function registerInsightRoutes(
       )
     })
 
-    app.post<{ Params: { token: string } }>('/a/:token', async (request, reply) => {
-      const decoded = router.verifyActionToken(request.params.token)
-      if (!decoded) return reply.status(410).type('text/html').send(expiredPage)
+    // The confirmation page is a plain HTML form, so its POST arrives urlencoded,
+    // which Fastify answers with 415 unless a parser is registered. Scoped to
+    // this one route. The body carries nothing; the token in the URL does.
+    await app.register(async (scope) => {
+      scope.addContentTypeParser(
+        'application/x-www-form-urlencoded',
+        { parseAs: 'string' },
+        (_req, body, done) => done(null, body),
+      )
+      scope.post<{ Params: { token: string } }>('/a/:token', async (request, reply) => {
+        const decoded = router.verifyActionToken(request.params.token)
+        if (!decoded) return reply.status(410).type('text/html').send(expiredPage)
 
-      // The confirmation form posts from the API's own origin — anything
-      // else presenting a browser Origin header is a cross-site attempt.
-      // (Non-browser clients omit Origin; the token is still their gate —
-      // so the check only fires when an Origin header is present.)
-      if (request.headers.origin && !isOriginAllowedForCookieAuth(request)) {
-        return reply
-          .status(403)
-          .type('text/html')
-          .send(linkPage('Not allowed', `<h1>Request rejected</h1>`))
-      }
-
-      const base = {
-        id: decoded.insight_id,
-        tenantId: decoded.tenant_id,
-        ip: request.ip,
-        userAgent: request.headers['user-agent'],
-      }
-
-      if (decoded.action === 'approve') {
-        // Authenticated continuation: the approving session must belong to
-        // the token's tenant — an unauthenticated bearer link can no longer
-        // dispatch external effects.
-        const ctx = request.authContext
-        if (!ctx || ctx.tenant_id !== decoded.tenant_id) {
+        // The confirmation form posts from the API's own origin — anything
+        // else presenting a browser Origin header is a cross-site attempt.
+        // (Non-browser clients omit Origin; the token is still their gate —
+        // so the check only fires when an Origin header is present.)
+        if (request.headers.origin && !isOriginAllowedForCookieAuth(request)) {
           return reply
-            .status(401)
+            .status(403)
             .type('text/html')
-            .send(
-              linkPage(
-                'Sign in required',
-                `<h1>Sign in to approve</h1><p>Open LifeKeel, sign in, then return to this link — it's valid for 7 days.</p>
-               <p><a href="${escHtml(appUrl)}"><button class="primary">Open LifeKeel</button></a></p>`,
-              ),
-            )
+            .send(linkPage('Not allowed', `<h1>Request rejected</h1>`))
         }
-        const outcome = await approveInsightDecision({
+
+        const base = {
+          id: decoded.insight_id,
+          tenantId: decoded.tenant_id,
+          ip: request.ip,
+          userAgent: request.headers['user-agent'],
+        }
+
+        if (decoded.action === 'approve') {
+          // Authenticated continuation: the approving session must belong to
+          // the token's tenant — an unauthenticated bearer link can no longer
+          // dispatch external effects.
+          const ctx = request.authContext
+          if (!ctx || ctx.tenant_id !== decoded.tenant_id) {
+            return reply
+              .status(401)
+              .type('text/html')
+              .send(
+                linkPage(
+                  'Sign in required',
+                  `<h1>Sign in to approve</h1><p>Open LifeKeel, sign in, then return to this link — it's valid for 7 days.</p>
+                 <p><a href="${escHtml(appUrl)}"><button class="primary">Open LifeKeel</button></a></p>`,
+                ),
+              )
+          }
+          // The gated /insights/:id/approve route is role-checked by the auth
+          // hook. This route is on the open list, so it checks for itself.
+          if (!canPerform(ctx.roles ?? [], 'insights', 'approve')) {
+            return reply
+              .status(403)
+              .type('text/html')
+              .send(
+                linkPage(
+                  'Not allowed',
+                  `<h1>You can't approve this</h1><p>Ask your family organizer to review it in LifeKeel.</p>`,
+                ),
+              )
+          }
+          const outcome = await approveInsightDecision({
+            ...base,
+            userId: ctx.user_id,
+            via: 'signed_link',
+          })
+          if (outcome.code !== 200) {
+            const err = (outcome.body as { error?: string }).error ?? 'Please try again'
+            return reply
+              .status(outcome.code)
+              .type('text/html')
+              .send(
+                linkPage(
+                  "Couldn't approve",
+                  `<h1>Couldn't approve that insight</h1><p>${escHtml(err)}</p>`,
+                ),
+              )
+          }
+          const msg = (outcome.body as { message?: string }).message ?? 'Done'
+          return reply
+            .type('text/html')
+            .send(linkPage('Done', `<h1>Approved</h1><p>${escHtml(msg)}</p>`))
+        }
+
+        // Dismiss keeps bearer semantics — see the comment above GET /a/:token.
+        const outcome = await dismissInsightDecision({
           ...base,
-          userId: ctx.user_id,
+          userId: 'signed-link',
           via: 'signed_link',
         })
         if (outcome.code !== 200) {
@@ -1255,39 +1314,16 @@ export async function registerInsightRoutes(
             .type('text/html')
             .send(
               linkPage(
-                "Couldn't approve",
-                `<h1>Couldn't approve that insight</h1><p>${escHtml(err)}</p>`,
+                "Couldn't dismiss",
+                `<h1>Couldn't dismiss that insight</h1><p>${escHtml(err)}</p>`,
               ),
             )
         }
         const msg = (outcome.body as { message?: string }).message ?? 'Done'
         return reply
           .type('text/html')
-          .send(linkPage('Done', `<h1>Approved</h1><p>${escHtml(msg)}</p>`))
-      }
-
-      // Dismiss keeps bearer semantics — see the comment above GET /a/:token.
-      const outcome = await dismissInsightDecision({
-        ...base,
-        userId: 'signed-link',
-        via: 'signed_link',
+          .send(linkPage('Done', `<h1>Dismissed</h1><p>${escHtml(msg)}</p>`))
       })
-      if (outcome.code !== 200) {
-        const err = (outcome.body as { error?: string }).error ?? 'Please try again'
-        return reply
-          .status(outcome.code)
-          .type('text/html')
-          .send(
-            linkPage(
-              "Couldn't dismiss",
-              `<h1>Couldn't dismiss that insight</h1><p>${escHtml(err)}</p>`,
-            ),
-          )
-      }
-      const msg = (outcome.body as { message?: string }).message ?? 'Done'
-      return reply
-        .type('text/html')
-        .send(linkPage('Done', `<h1>Dismissed</h1><p>${escHtml(msg)}</p>`))
     })
 
     // GET /why/:token — read-only evidence view, safe as a plain GET.
@@ -1296,7 +1332,11 @@ export async function registerInsightRoutes(
       if (!decoded) return reply.status(410).type('text/html').send(expiredPage)
       const col = await getInsightsCollection()
       const insight = await col.findOne(
-        { id: decoded.insight_id, tenant_id: decoded.tenant_id },
+        {
+          id: decoded.insight_id,
+          tenant_id: decoded.tenant_id,
+          ...HOUSEHOLD_VISIBLE_INSIGHTS,
+        },
         {
           projection: {
             hypothesis: 1,
@@ -1358,7 +1398,7 @@ export async function registerInsightRoutes(
       const insightIds = rows.map((r) => r['insight_id'] as string)
       const insights = await col
         .find(
-          { id: { $in: insightIds }, tenant_id },
+          { id: { $in: insightIds }, tenant_id, ...HOUSEHOLD_VISIBLE_INSIGHTS },
           { projection: { id: 1, hypothesis: 1, reasoning: 1, urgency: 1, state: 1, category: 1 } },
         )
         .toArray()
@@ -1487,7 +1527,7 @@ export async function registerInsightRoutes(
       const { id } = request.params
       try {
         const col = await getInsightsCollection()
-        const insight = await col.findOne({ id, tenant_id })
+        const insight = await col.findOne({ id, tenant_id, ...(await visibleTo(request)) })
         if (!insight) return reply.status(404).send({ error: 'Insight not found' })
 
         const content = await generateDraft(taskLlm('draft.outreach.v1', tenant_id), {
@@ -1623,7 +1663,7 @@ export async function registerInsightRoutes(
         return reply.status(503).send({ error: 'System admin token not configured' })
       }
       const bodyToken = request.body?.token ?? request.headers['x-system-token']
-      if (bodyToken !== adminToken) {
+      if (!secretMatches(bodyToken, adminToken)) {
         return reply.status(403).send({ error: 'Invalid system token' })
       }
       const { dry_run } = request.body ?? {}
@@ -1642,12 +1682,7 @@ export async function registerInsightRoutes(
 
       if (dry_run) {
         const count = await col.countDocuments(staleFilter)
-        const samples = await col
-          .find(staleFilter)
-          .limit(5)
-          .project({ _id: 1, tenant_id: 1, reasoning: 1, created_at: 1 })
-          .toArray()
-        return { dry_run: true, would_archive: count, samples }
+        return { dry_run: true, would_archive: count }
       }
 
       const result = await col.updateMany(staleFilter, {

@@ -20,6 +20,7 @@ const MARCH_SWEEP = new Date('2026-03-01T06:30:00Z')
 
 function matches(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([k, v]) => {
+    if (k === '$nor') return !(v as Record<string, unknown>[]).some((c) => matches(doc, c))
     if (v && typeof v === 'object' && '$gte' in (v as Record<string, unknown>)) {
       return (
         new Date(doc[k] as string | Date).getTime() >=

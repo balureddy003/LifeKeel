@@ -111,7 +111,6 @@ const EXEMPT_COLLECTIONS = new Set([
   // commercial plane (pre-signup/operator-scoped). Leads matching a deleted
   // account's email are removed by CUSTOM_DELETES (R19).
   'campaigns',
-  'case_studies',
   'blog_posts',
   'groups',
   'invite_codes',
@@ -336,22 +335,17 @@ describe('architecture claims: session, login, and signed-link hardening', () =>
     // handlers can use authContext — but that path used to run NO liveness
     // checks, so a deleted account's still-valid JWT minted a live context
     // (UAT D4). It must apply the gated path's checks: mfa_pending, user
-    // suspension, sessions_revoked_at vs iat, tenant active/trial.
+    // suspension, sessions_revoked_at vs iat, tenant status. Both branches go
+    // through one function, whose behaviour auth/__tests__/session-gate.test.ts
+    // covers; this only pins that neither branch verifies a token by itself.
     const src = readSrc('apps/api/src/server.ts')
-    const opportunistic = src.match(
-      /const opportunistic = [\s\S]{0,2500}?request\.authContext = ctx/,
-    )
-    expect(opportunistic).not.toBeNull()
-    const block = opportunistic![0]
-    expect(block).toContain('ctx.mfa_pending')
-    // The checks live in one shared function (auth/liveness.ts), also used
-    // by the email-OTP verify step, so the two paths can't drift.
-    expect(block).toContain('checkAccountLiveness(')
-    expect(block).toContain('issuedAtSeconds: ctx.iat')
-    const liveness = readSrc('apps/api/src/auth/liveness.ts')
-    expect(liveness).toContain('sessions_revoked_at')
-    expect(liveness).toContain("'suspended'")
-    expect(liveness).toContain("status: { $in: ['active', 'trial'] }")
+    const hook = src.slice(src.indexOf('// ─── Auth middleware'), src.indexOf('// ─── Routes'))
+    expect(hook.match(/authenticateSession\(/g)).toHaveLength(2)
+    expect(hook).not.toContain('auth.verify(')
+    const gate = readSrc('apps/api/src/auth/session-gate.ts')
+    expect(gate).toContain('ctx.mfa_pending')
+    expect(gate).toContain('checkAccountLiveness(')
+    expect(gate).toContain('isSessionTokenRevoked(')
   })
 
   it('delivery signing has no weak secret fallback — missing secret fails closed', () => {

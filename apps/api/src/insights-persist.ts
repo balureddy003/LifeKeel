@@ -19,6 +19,7 @@ import { getTenantCollection } from '@lifekeel/platform'
 import { ensureVerifiedMoments } from './verified-moments.js'
 import type { DeliveryRouter } from './delivery/delivery-router.js'
 import { buildDedupeKey, emitReadinessEvent } from './feed/emit.js'
+import { isMemberPrivateInsight } from './family/insight-visibility.js'
 import { DETECTOR_TO_COMPONENT } from './routes/family-readiness.js'
 
 // Feed domain for an insight: the detector→component map, except debt
@@ -37,6 +38,8 @@ function emitInsightEvent(
   insight: Insight,
   type: 'insight_opened' | 'insight_repeated' | 'insight_resolved',
 ): void {
+  // The feed is read by the whole household; a private insight stays off it.
+  if (isMemberPrivateInsight(insight)) return
   try {
     const urgency = insight.urgency
     emitReadinessEvent(db, tenantId, {

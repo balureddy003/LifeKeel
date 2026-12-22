@@ -17,7 +17,7 @@
  *   5. Return a summary of succeeded / failed actions
  *
  * Supported action types (keyword → intent):
- *   "send * reminder"   → send_email (via SendGrid)
+ *   "send * reminder"   → send_email (to the approver, platform mail)
  *   "send * whatsapp"   → send_whatsapp (via Twilio)
  *   "escalate *"        → send_email with escalation flag
  *   "tag customer *"    → crm_tag
@@ -45,7 +45,11 @@ import type { Db, Collection } from 'mongodb'
 import { decryptEnveloped } from '../crypto/envelope.js'
 import type { Insight } from '@lifekeel/engine'
 import type { ActionReceipt, ActionReceiptOutcome } from '@lifekeel/workflows'
+import { formatMoney, type Currency } from '@lifekeel/platform'
+import sgMail from '@sendgrid/mail'
 import { randomUUID, createHash } from 'node:crypto'
+import { resolveAlertEmail } from '../delivery/alert-email.js'
+import { emailConfigured, emailFromAddress } from '../email/transport.js'
 
 export type ActionType = 'send_email' | 'send_whatsapp' | 'crm_tag' | 'log_only'
 
@@ -84,7 +88,11 @@ const ACTION_CLAIM_STALE_MS = 2 * 60 * 1000
 function classifyDispatchError(
   err: unknown,
 ): Extract<ActionReceiptOutcome, 'execution_failed' | 'execution_ambiguous'> {
-  const message = err instanceof Error ? err.message : String(err)
+  // Mail transports carry the provider's HTTP status as a numeric `code`.
+  const code = (err as { code?: unknown } | null)?.code
+  if (typeof code === 'number' && code >= 100 && code < 600)
+    return code >= 500 ? 'execution_ambiguous' : 'execution_failed'
+  const message = `${typeof code === 'string' ? code : ''} ${err instanceof Error ? err.message : String(err)}`
   const statusMatch = message.match(/\b([1-5]\d{2})\b/)
   if (statusMatch) return Number(statusMatch[1]) >= 500 ? 'execution_ambiguous' : 'execution_failed'
   if (/timeout|ETIMEDOUT|ECONNRESET|network/i.test(message)) return 'execution_ambiguous'
@@ -144,7 +152,7 @@ function intentsFor(actions: string[], declared: DeclaredIntent[] | undefined): 
 export interface ActionPreview {
   label: string
   type: ActionType
-  /** true when approval dispatches to an external provider (SendGrid/Twilio/CRM). */
+  /** true when approval dispatches to an external provider (email/Twilio/CRM). */
   external: boolean
   /** Plain-language consequence shown on the approval gate. */
   summary: string
@@ -153,7 +161,7 @@ export interface ActionPreview {
 const ACTION_TYPE_EFFECTS: Record<ActionType, { external: boolean; summary: string }> = {
   send_email: {
     external: true,
-    summary: 'Sends a real email to your account address via SendGrid',
+    summary: 'Sends a real email to your own account address',
   },
   send_whatsapp: { external: true, summary: 'Sends a real WhatsApp message via Twilio' },
   crm_tag: { external: true, summary: 'Adds a tag to a contact in your connected CRM' },
@@ -413,31 +421,35 @@ export class ActionExecutor {
   // Each fetches the tenant's connector credential and calls the provider API.
   // Credentials are retrieved from connector_credentials collection (AES-256-GCM encrypted).
 
+  /**
+   * Always a self-send: the person who approved gets the email. Goes through
+   * the platform mail transport. Families cannot connect their own SendGrid
+   * account, so a tenant credential would never exist.
+   */
   private async sendEmail(intent: ActionIntent, insight: Insight, tenantId: string): Promise<void> {
-    const creds = await this.getCredential(tenantId, 'sendgrid')
-    if (!creds?.api_key) throw new Error('SendGrid not connected')
+    if (!emailConfigured()) throw new Error('Email is not configured')
+    const to = await this.approverEmail(tenantId, intent.params['approved_by'])
+    if (!to) throw new Error('No email address on file for the person who approved this')
 
-    const apiKey = await decryptEnveloped(this.db, creds.api_key as string)
-    if (!apiKey) throw new Error('SendGrid API key missing')
-
-    const recipientEmail = await this.getTenantContactEmail(tenantId)
-
-    const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        personalizations: [{ to: [{ email: recipientEmail }] }],
-        from: { email: 'insights@lifekeel.co.uk', name: 'LifeKeel' },
-        subject: `Action recommended: ${intent.label}`,
-        content: [
-          {
-            type: 'text/plain',
-            value: `${insight.reasoning}\n\nAction: ${intent.label}\n\nEstimated impact: £${Math.round(insight.estimated_impact_low / 100)}–£${Math.round(insight.estimated_impact_high / 100)}`,
-          },
-        ],
-      }),
+    const apiKey = process.env['SENDGRID_API_KEY']
+    if (apiKey) sgMail.setApiKey(apiKey)
+    const impact = this.impactLine(insight)
+    await sgMail.send({
+      to,
+      from: { email: emailFromAddress() ?? 'insights@lifekeel.co.uk', name: 'LifeKeel' },
+      subject: `Your reminder: ${intent.label}`,
+      text: [insight.reasoning, `You approved: ${intent.label}`, impact]
+        .filter(Boolean)
+        .join('\n\n'),
     })
-    if (!res.ok) throw new Error(`SendGrid ${res.status}: ${await res.text()}`)
+  }
+
+  private impactLine(insight: Insight): string | null {
+    const low = insight.estimated_impact_low
+    const high = insight.estimated_impact_high
+    if (typeof low !== 'number' || typeof high !== 'number' || high <= 0) return null
+    const currency = ((insight as { currency?: string }).currency ?? 'GBP') as Currency
+    return `Estimated size of the gap: ${formatMoney(Math.round(low), currency)} to ${formatMoney(Math.round(high), currency)}`
   }
 
   private async sendWhatsApp(
@@ -499,10 +511,19 @@ export class ActionExecutor {
     > | null>
   }
 
-  private async getTenantContactEmail(tenantId: string): Promise<string> {
-    const settings = (await this.db
-      .collection('tenant_settings')
-      .findOne({ tenant_id: tenantId })) as { contact_email?: string } | null
-    return settings?.contact_email ?? `ops+${tenantId}@lifekeel.co.uk`
+  /**
+   * The approver's own account address, or the household alert address when the
+   * approver has none. Never an internal LifeKeel mailbox: this is family text.
+   */
+  private async approverEmail(tenantId: string, approvedBy: unknown): Promise<string | null> {
+    if (typeof approvedBy === 'string' && approvedBy) {
+      const user = (await this.db
+        .collection('users')
+        .findOne({ tenant_id: tenantId, id: approvedBy }, { projection: { email: 1 } })) as {
+        email?: string
+      } | null
+      if (user?.email) return user.email
+    }
+    return resolveAlertEmail(this.db, tenantId)
   }
 }
