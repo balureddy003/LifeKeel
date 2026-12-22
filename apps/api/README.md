@@ -2,7 +2,7 @@
 
 The LifeKeel backend — Fastify, trimmed down from kairos-ai's full
 multi-vertical `apps/api` to just what `apps/web` calls plus the marketing
-surfaces (blog, case studies, growth events). See `ARCHITECTURE.md` for how
+surfaces (blog, growth events). See `ARCHITECTURE.md` for how
 this maps to the four-layer LifeKeel vision, and root `SECURITY.md` for
 exactly what was removed from the original copy and why.
 
@@ -15,7 +15,7 @@ construction, cron scheduling, route registration, in one file (a known
 
 - `src/routes/` — 15 registered route modules (auth, family group/
   financial-profile/connectors/inbox, documents, billing, insights,
-  connector-credentials, metrics, settings, blog, case-studies,
+  connector-credentials, metrics, settings, blog,
   growth-events). Every other route file kairos-ai shipped was deleted, not
   just unregistered.
 - `src/ocr/` — GPT-4o vision document extraction (insurance policies,

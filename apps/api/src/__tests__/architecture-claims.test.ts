@@ -111,7 +111,6 @@ const EXEMPT_COLLECTIONS = new Set([
   // commercial plane (pre-signup/operator-scoped). Leads matching a deleted
   // account's email are removed by CUSTOM_DELETES (R19).
   'campaigns',
-  'case_studies',
   'blog_posts',
   'groups',
   'invite_codes',

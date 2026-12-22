@@ -9,7 +9,7 @@ or contact the repo owner directly rather than filing publicly.
 - `apps/api` — kairos-ai's `apps/api` Fastify backend, copied wholesale on
   2026-09-12 (to keep parity with the source repo and minimize risk), then
   trimmed on the same day to what LifeKeel actually calls plus the marketing
-  surfaces (blog, case studies, growth events) that support self-serve
+  surfaces (blog, growth events) that support self-serve
   growth. See "Trimmed from the full copy" below for exactly what was
   removed. (Note: the "13 route modules" figure below is the 2026-09-12
   post-trim count — the API has since grown product routes and registers
@@ -132,7 +132,8 @@ trading, property, social, SCIM/enterprise identity, federated learning,
 marketplace, teams, goals/workflows — none of it reachable from LifeKeel.
 Trimmed down `apps/api/src/server.ts` from 67 registered route modules to
 13 (auth, connector-credentials, family group/financial-profile/connectors/
-inbox, documents, billing, insights, blog, case-studies, growth-events),
+inbox, documents, billing, insights, blog, case-studies (removed 2026-12:
+no page used it and its approve route had no operator check), growth-events),
 plus the Prometheus `/metrics` endpoint (generic ops tooling, kept
 regardless of vertical). Also removed:
 
@@ -149,7 +150,7 @@ regardless of vertical). Also removed:
 - ~18 test files whose target route/job was deleted; kept 10 covering
   still-live code (auth-users, auth-social, connector-credentials, billing,
   documents, family-connectors, family-financial-profile, family-inbox,
-  growth-events, blog, case-studies, plus generic engine/ML-isolation and
+  growth-events, blog, plus generic engine/ML-isolation and
   email-connector coverage).
 
 ## Removed: the dormant workflow engine and its YAML (2026-09-12)

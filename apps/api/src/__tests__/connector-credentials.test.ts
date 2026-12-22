@@ -31,13 +31,14 @@ vi.mock('@lifekeel/pipeline', () => ({
 
 const TEST_TENANT = 'tenant-connector-test'
 
+const credCol = {
+  replaceOne: vi.fn(async () => ({})),
+  findOne: vi.fn(async () => null),
+  find: vi.fn(() => ({ project: () => ({ toArray: async () => [] }), toArray: async () => [] })),
+  deleteOne: vi.fn(async () => ({})),
+}
+
 function makeDb() {
-  const credCol = {
-    replaceOne: vi.fn(async () => ({})),
-    findOne: vi.fn(async () => null),
-    find: vi.fn(() => ({ project: () => ({ toArray: async () => [] }), toArray: async () => [] })),
-    deleteOne: vi.fn(async () => ({})),
-  }
   return { collection: withTenantKeys(() => credCol) } as any
 }
 
@@ -116,5 +117,22 @@ describe('POST /connectors/:id/credentials', () => {
     expect(body.code).toBe('CREDENTIALS_REJECTED')
     expect(testConnectionMock).toHaveBeenCalledTimes(1)
     expect(backfillMock).not.toHaveBeenCalled()
+  })
+
+  it('a refused new key puts the working one back instead of disconnecting', async () => {
+    testConnectionMock.mockResolvedValueOnce({ success: false, message: 'Unauthorized' })
+    credCol.deleteOne.mockClear()
+    const working = { tenant_id: TEST_TENANT, connector_id: 'gmail', api_key: 'enc:working' }
+    credCol.findOne.mockResolvedValueOnce(working as never)
+    const app = await buildApp(true)
+    const response = await app.inject({
+      method: 'POST',
+      url: '/connectors/gmail/credentials',
+      payload: { auth_type: 'api_key', api_key: 'mistyped' },
+    })
+    expect(response.statusCode).toBe(422)
+    expect(credCol.deleteOne).not.toHaveBeenCalled()
+    const writes = credCol.replaceOne.mock.calls as unknown as unknown[][]
+    expect(writes.at(-1)![1]).toEqual(working)
   })
 })

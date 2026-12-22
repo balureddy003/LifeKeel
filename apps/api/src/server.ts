@@ -13,7 +13,7 @@ import { installResendTransport } from './email/transport.js'
  * LifeKeel API Server — Fastify
  *
  * A full copy of kairos-ai's apps/api, trimmed to what LifeKeel (apps/web)
- * actually calls plus the marketing surfaces (blog, case studies, growth
+ * actually calls plus the marketing surfaces (blog, growth
  * events) that support self-serve growth. See SECURITY.md for the full
  * list of routes/crons/packages removed and why.
  *
@@ -25,7 +25,7 @@ import { installResendTransport } from './email/transport.js'
  *
  * Route map (registered further down — search "Modular route handlers"):
  *   /auth/*, /connectors/*, /family*, /documents*, /billing/*, /inbox*,
- *   /insights, /blog/*, /case-studies, /growth/*, /metrics
+ *   /insights, /blog/*, /growth/*, /metrics
  *   GET  /health              — server liveness (unauthenticated)
  */
 
@@ -64,11 +64,11 @@ import {
   validateLicenseKey,
   createLogger,
   initTelemetry,
-
   LlmResponseCache,
   MongoLlmCacheStore,
   LlmBudgetGuard,
-  LocalEmbeddingProvider} from '@lifekeel/platform'
+  LocalEmbeddingProvider,
+} from '@lifekeel/platform'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -123,7 +123,6 @@ import {
   sandboxMiddleware,
   sandboxWriteMiddleware,
 } from './middleware/sandbox.js'
-import { registerCaseStudyRoutes } from './routes/case-studies.js'
 import { registerDocumentRoutes } from './routes/documents.js'
 import { registerVaultRoutes } from './routes/vault.js'
 import { registerAuditLogRoutes } from './routes/audit-log.js'
@@ -1006,7 +1005,7 @@ app.get('/pipeline-connectors', async () => ({
 
 // Modular route handlers
 // Trimmed to what LifeKeel (apps/web) actually calls, plus the marketing
-// surfaces (blog, case studies, growth events) that support self-serve
+// surfaces (blog, growth events) that support self-serve
 // growth. Everything else kairos-ai's apps/api serves — trading/property/
 // social verticals, workflows/goals, SCIM, federated learning, the
 // marketplace, teams — isn't reachable from LifeKeel and was removed rather
@@ -1026,7 +1025,6 @@ if (workflowDb) {
   await registerSocialAuthRoutes(app, auth, workflowDb)
 }
 if (workflowDb) {
-  registerCaseStudyRoutes(app, workflowDb)
   registerConnectorCredentialRoutes(app, workflowDb, connectorLoader, eventGenerator, engine)
   registerBillingRoutes(app, workflowDb)
   registerBlogRoutes(app, workflowDb)
