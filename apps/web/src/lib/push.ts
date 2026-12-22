@@ -181,6 +181,42 @@ export async function unsubscribeNativePush(authToken?: string | null): Promise<
 }
 
 /**
+ * On launch, tell the API whose device this is. Only for a device that is
+ * already registered: it never asks for permission and changes no preference.
+ * It also puts back a registration the server dropped when another member left.
+ */
+export async function refreshPushRegistration(): Promise<void> {
+  const token = getToken()
+  const post = (path: string, body: Record<string, unknown>) =>
+    credFetch(`${getApiBase()}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ ...body, refresh: true }),
+    })
+  try {
+    const deviceToken = await getStoredPushToken()
+    if (deviceToken) {
+      await post('/push/mobile/subscribe', { token: deviceToken, platform: nativePlatform() })
+      return
+    }
+    if (!isPushSupported()) return
+    // getRegistration, not ready: ready never settles without a service worker.
+    const reg = await navigator.serviceWorker.getRegistration()
+    const subscription = await reg?.pushManager.getSubscription()
+    if (!subscription) return
+    await post('/push/subscribe', {
+      endpoint: subscription.endpoint,
+      keys: subscription.toJSON().keys,
+    })
+  } catch {
+    // Best effort: tried again on the next launch.
+  }
+}
+
+/**
  * Sign-out cleanup: stop this device receiving the signed-out user's alerts,
  * on a phone or iPad the next person may pick up. The session token is read
  * once, up front, because the local wipe removes it. Best effort: sign-out

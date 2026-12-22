@@ -427,10 +427,71 @@ describe('router: dead devices and the email floor (real MongoDB)', () => {
 
   it('stores the device platform when a token is registered', async () => {
     const router = new DeliveryRouter(db as never)
-    await router.saveMobilePushToken(T, 'token-abcdef-1', 'ios')
-    await router.saveMobilePushToken(T, 'token-abcdef-2')
+    await router.saveMobilePushToken(T, 'u1', 'token-abcdef-1', 'ios')
+    await router.saveMobilePushToken(T, 'u1', 'token-abcdef-2')
     const rows = await db.collection('mobile_push_tokens').find({}).sort({ token: 1 }).toArray()
     expect(rows.map((r) => r['platform'])).toEqual(['ios', undefined])
+  })
+
+  it('a device belongs to the person and household that registered it last', async () => {
+    const router = new DeliveryRouter(db as never)
+    const sub = { endpoint: 'https://push.test/1', keys: { p256dh: 'a', auth: 'b' } }
+    await router.savePushSubscription('old-household', 'u1', sub)
+    await router.saveMobilePushToken('old-household', 'u1', 'token-abcdef-1')
+    await router.savePushSubscription(T, 'u2', sub)
+    await router.saveMobilePushToken(T, 'u2', 'token-abcdef-1')
+    for (const name of ['web_push_subscriptions', 'mobile_push_tokens']) {
+      const rows = await db.collection(name).find({}).toArray()
+      expect(rows.map((r) => [r['tenant_id'], r['user_id']])).toEqual([[T, 'u2']])
+    }
+  })
+
+  describe('daily digest', () => {
+    const queue = () =>
+      db.collection('digest_queue').insertOne({ tenant_id: T, sent: false, insight: { id: 'i1' } })
+    const roster = () =>
+      db.collection('family_groups').insertOne({
+        tenant_id: T,
+        members: [
+          { id: 'm1', name: 'Org', email: 'org@x.test', role: 'organizer', status: 'active' },
+        ],
+      })
+    const digestRouter = () => {
+      const router = new DeliveryRouter(db as never)
+      const sentTo: string[] = []
+      ;(router as unknown as Record<string, unknown>)['email'] = {
+        send: async (to: string) => (sentTo.push(to), ok),
+      }
+      return { router, sentTo }
+    }
+    beforeEach(async () => {
+      await db.collection('digest_queue').deleteMany({})
+      await db.collection('family_groups').deleteMany({})
+      await db.collection('delivery_preferences').deleteMany({})
+    })
+
+    it('goes to the organizer when no address was ever picked, once', async () => {
+      await roster()
+      await queue()
+      await db
+        .collection('delivery_preferences')
+        .insertOne({ tenant_id: T, enabled: true, digest_mode: true, channels: ['email'] })
+      const { router, sentTo } = digestRouter()
+      expect((await router.sendDigest(T))?.success).toBe(true)
+      await router.sendDigest(T)
+      expect(sentTo).toEqual(['org@x.test'])
+    })
+
+    it('goes out without a preferences row, but not when alerts are turned off', async () => {
+      await roster()
+      await queue()
+      const { router, sentTo } = digestRouter()
+      await db.collection('delivery_preferences').insertOne({ tenant_id: T, enabled: false })
+      expect(await router.sendDigest(T)).toBeNull()
+      await db.collection('delivery_preferences').deleteMany({})
+      await router.sendDigest(T)
+      expect(sentTo).toEqual(['org@x.test'])
+    })
   })
 
   it('reports channel state as counts only, and GET /family/channels is adult-only', async () => {

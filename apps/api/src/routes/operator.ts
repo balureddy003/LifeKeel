@@ -75,6 +75,22 @@ import { calibrationSummary, CALIBRATION_MATCH_WINDOW_DAYS } from '../life-event
 import { localModelQueueSummary } from './metrics.js'
 import { formatMicroDollars, getAllCircuitBreakers } from '@lifekeel/platform'
 import type { SupportCaseDoc, SupportMessage } from './support.js'
+import { TERMINAL_TENANT_STATUSES } from '../billing/cancel-on-delete.js'
+import { removePushDevicesFor } from '../delivery/push-devices.js'
+
+/** Credentials and live tokens. Never leave the user row, not even in a data export. */
+const USER_SECRET_FIELDS = [
+  'password_hash',
+  'salt',
+  'password_reset_token',
+  'password_reset_token_hash',
+  'email_verification_token',
+  'email_verification_token_hash',
+  'mfa_secret',
+  'mfa_pending_secret',
+  'mfa_recovery_hashes',
+  'registration_version',
+] as const
 
 const QuerySchema = z.object({
   q: z.string().trim().max(100).optional(),
@@ -589,11 +605,17 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
       const before = await users.findOne({ id: request.params.id })
       if (!before) return reply.status(404).send({ error: 'User not found or already suspended' })
       const result = await users.updateOne(
-        { id: request.params.id, status: { $ne: 'suspended' } },
+        // An erased or removed account has no access to suspend, and suspending it
+        // would let reactivate turn it back into a live one.
+        { id: request.params.id, status: { $nin: ['suspended', 'erased', 'removed'] } },
         { $set: { status: 'suspended', suspended_at: new Date(), updated_at: new Date() } },
       )
       if (result.matchedCount === 0)
-        return reply.status(404).send({ error: 'User not found or already suspended' })
+        return reply
+          .status(404)
+          .send({ error: 'User not found, already suspended, or no longer has an account' })
+      if (before['tenant_id'])
+        await removePushDevicesFor(db, before['tenant_id'] as string, [request.params.id])
       const after = await users.findOne({ id: request.params.id })
       await audit.log(
         request,
@@ -751,13 +773,21 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
       })
       const result = await tenants.updateOne(
         {
-          $or: [{ tenant_id: request.params.id }, { id: request.params.id }],
-          status: { $ne: 'suspended' },
+          // A household being deleted must stay that way: suspending it would
+          // let reactivate bring it back. One suspended for unpaid bills (no
+          // suspended_at) can still be suspended, so that paying won't lift it.
+          $and: [
+            { $or: [{ tenant_id: request.params.id }, { id: request.params.id }] },
+            { $or: [{ status: { $ne: 'suspended' } }, { suspended_at: null }] },
+          ],
+          status: { $nin: [...TERMINAL_TENANT_STATUSES] },
         },
         { $set: { status: 'suspended', suspended_at: new Date(), updated_at: new Date() } },
       )
       if (result.matchedCount === 0)
-        return reply.status(404).send({ error: 'Tenant not found or already suspended' })
+        return reply
+          .status(404)
+          .send({ error: 'Tenant not found, already suspended, or being deleted' })
       const after = await tenants.findOne({
         $or: [{ tenant_id: request.params.id }, { id: request.params.id }],
       })
@@ -812,6 +842,8 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
         return reply.status(400).send({ error: 'A reason of at least 5 characters is required' })
       const user = await users.findOne({ id: request.params.id })
       if (!user) return reply.status(404).send({ error: 'User not found' })
+      if (user['status'] === 'erased' || user['status'] === 'removed')
+        return reply.status(409).send({ error: 'This account no longer has access' })
       const token = randomBytes(32).toString('hex')
       await users.updateOne(
         { id: request.params.id },
@@ -918,7 +950,14 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
         { id: request.params.id, mfa_enabled: true },
         {
           $set: { mfa_enabled: false, sessions_revoked_at: new Date(), updated_at: new Date() },
-          $unset: { mfa_secret: '', mfa_pending_secret: '', mfa_recovery_hashes: '' },
+          $unset: {
+            mfa_secret: '',
+            mfa_pending_secret: '',
+            mfa_recovery_hashes: '',
+            mfa_last_step: '',
+            mfa_failed_attempts: '',
+            mfa_locked_until: '',
+          },
         },
       )
       if (result.matchedCount === 0)
@@ -949,12 +988,7 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
       const user = await users.findOne(
         { id: request.params.id },
         {
-          projection: {
-            password_hash: 0,
-            salt: 0,
-            password_reset_token: 0,
-            email_verification_token: 0,
-          },
+          projection: Object.fromEntries(USER_SECRET_FIELDS.map((field) => [field, 0])),
         },
       )
       if (!user) return reply.status(404).send({ error: 'User not found' })
@@ -1060,17 +1094,19 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
             updated_at: now,
           },
           $unset: {
-            password_hash: '',
-            salt: '',
+            ...Object.fromEntries(USER_SECRET_FIELDS.map((field) => [field, ''])),
             avatar_color: '',
             attribution: '',
+            last_touch: '',
             external_id: '',
             external_provider: '',
             email_verified: '',
-            email_verification_token: '',
             email_verification_expires: '',
-            password_reset_token: '',
             password_reset_expires: '',
+            mfa_enabled: '',
+            mfa_last_step: '',
+            mfa_failed_attempts: '',
+            mfa_locked_until: '',
             locked_until: '',
             failed_login_attempts: '',
           },
@@ -1092,6 +1128,8 @@ export async function registerOperatorRoutes(app: FastifyInstance, db: Db): Prom
       // If the erased user held operator privileges, drop the record too —
       // a tombstone account must retain no privileged surface.
       await db.collection('platform_operators').deleteOne({ user_id: request.params.id })
+      if (user['tenant_id'])
+        await removePushDevicesFor(db, user['tenant_id'] as string, [request.params.id])
       const erasedUser = await users.findOne({ id: request.params.id })
       await audit.log(
         request,

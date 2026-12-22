@@ -31,10 +31,10 @@ export async function resolveAlertEmail(db: Db, tenantId: string): Promise<strin
   const adult = members.find((m) => m.status === 'active' && m.email && !isMinorMember(m))
   if (adult?.email) return adult.email
   // No family doc yet (the setup wizard hasn't run) — the account itself.
-  const user = (await db.collection('users').findOne({ tenant_id: tenantId })) as {
+  const user = (await db
+    .collection('users')
+    .findOne({ tenant_id: tenantId, status: { $nin: ['removed', 'erased', 'suspended'] } })) as {
     email?: string
-    status?: string
   } | null
-  if (!user?.email || user.status === 'removed' || user.status === 'erased') return null
-  return user.email
+  return user?.email ?? null
 }

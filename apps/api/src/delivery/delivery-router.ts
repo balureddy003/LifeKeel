@@ -158,14 +158,26 @@ export class DeliveryRouter {
 
   // ─── Web push subscription management ──────────────────────────────────────
 
-  async savePushSubscription(tenantId: string, subscription: WebPushSubscription): Promise<void> {
-    await this.db
-      .collection('web_push_subscriptions')
-      .updateOne(
-        { tenant_id: tenantId, endpoint: subscription.endpoint },
-        { $set: { tenant_id: tenantId, ...subscription, subscribed_at: new Date() } },
-        { upsert: true },
-      )
+  /** The device belongs to whoever registered it last, in that household only. */
+  async savePushSubscription(
+    tenantId: string,
+    userId: string,
+    subscription: WebPushSubscription,
+  ): Promise<void> {
+    const col = this.db.collection('web_push_subscriptions')
+    await col.updateOne(
+      { tenant_id: tenantId, endpoint: subscription.endpoint },
+      {
+        $set: {
+          tenant_id: tenantId,
+          user_id: userId,
+          ...subscription,
+          subscribed_at: new Date(),
+        },
+      },
+      { upsert: true },
+    )
+    await col.deleteMany({ endpoint: subscription.endpoint, tenant_id: { $ne: tenantId } })
   }
 
   async removePushSubscription(tenantId: string, endpoint: string): Promise<void> {
@@ -184,14 +196,17 @@ export class DeliveryRouter {
 
   async saveMobilePushToken(
     tenantId: string,
+    userId: string,
     token: string,
     platform?: 'ios' | 'android',
   ): Promise<void> {
-    await this.db.collection('mobile_push_tokens').updateOne(
+    const col = this.db.collection('mobile_push_tokens')
+    await col.updateOne(
       { tenant_id: tenantId, token },
       {
         $set: {
           tenant_id: tenantId,
+          user_id: userId,
           token,
           ...(platform ? { platform } : {}),
           subscribed_at: new Date(),
@@ -199,6 +214,7 @@ export class DeliveryRouter {
       },
       { upsert: true },
     )
+    await col.deleteMany({ token, tenant_id: { $ne: tenantId } })
   }
 
   async removeMobilePushToken(tenantId: string, token: string): Promise<void> {
@@ -1154,7 +1170,13 @@ export class DeliveryRouter {
   /** Send a daily digest email of all queued insights for a tenant. */
   async sendDigest(tenantId: string): Promise<DeliveryResult | null> {
     const prefs = await this.getPreferences(tenantId)
-    if (!prefs || !prefs.enabled || !prefs.email_to) return null
+    if (prefs && !prefs.enabled) return null
+    // Same address the alerts use: almost no family has email_to set, and
+    // requiring it left every queued alert unsent.
+    const emailTo =
+      prefs?.email_to ??
+      (await resolveAlertEmail(this.db as unknown as import('mongodb').Db, tenantId))
+    if (!emailTo) return null
 
     const queued = (await this.db
       .collection('digest_queue')
@@ -1184,8 +1206,8 @@ export class DeliveryRouter {
     }
 
     const result = await this.email.send(
-      prefs.email_to,
-      prefs.business_name ?? 'LifeKeel',
+      emailTo,
+      prefs?.business_name ?? 'LifeKeel',
       digestNotification,
     )
     this.recordChannelSpend(result, tenantId, 'sendgrid', 'email', 'email')
