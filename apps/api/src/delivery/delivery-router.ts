@@ -30,10 +30,12 @@ import { RealWebPushSender, type WebPushSubscription } from './web-push-sender.j
 import { CompositeMobilePushSender, FcmMobilePushSender } from './fcm-sender.js'
 import { recordDeliveryLatency } from '../routes/metrics.js'
 import { recordSpend, spendCost } from '../spend-ledger.js'
+import { formatMoney } from '@lifekeel/platform'
 import { activeEmailProvider } from '../email/transport.js'
 import { decideSend, maybeOfferDigestOnly, recordSent } from './notification-budget.js'
 import { resolveAlertEmail } from './alert-email.js'
 import { isKindMuted } from './notification-catalogue.js'
+import { isMemberPrivateInsight } from '../family/insight-visibility.js'
 
 type Db = { collection: (name: string) => any }
 
@@ -459,6 +461,11 @@ export class DeliveryRouter {
     tenantId: string,
     opts?: { skipJudge?: boolean },
   ): Promise<DeliveryResult | null> {
+    // Every channel and the digest go to household-wide addresses and devices,
+    // so an insight private to one adult is never delivered. That adult sees it
+    // in their own list.
+    if (isMemberPrivateInsight(insight)) return null
+
     const storedPrefs = await this.getPreferences(tenantId)
     // Nothing in signup/onboarding ever writes a delivery_preferences doc,
     // and email_to is only set when an organizer picked an address — so for
@@ -1170,7 +1177,7 @@ export class DeliveryRouter {
       or_score: 1,
       estimated_impact_high: totalImpact,
       currency: 'GBP',
-      reasoning: `You have ${queued.length} insights worth up to ${(totalImpact / 100).toFixed(0)} in total. Open LifeKeel to review them all.`,
+      reasoning: `You have ${queued.length} insights worth up to ${formatMoney(Math.round(totalImpact))} in total. Open LifeKeel to review them all.`,
       action_url: `${this.webBaseUrl}/`,
       approve_url: `${this.webBaseUrl}/`,
       dismiss_url: `${this.webBaseUrl}/`,

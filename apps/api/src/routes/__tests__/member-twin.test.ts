@@ -29,24 +29,73 @@ const PROFILE = {
     life_cover_minor: 0,
     income_protection_monthly_minor: 10_000,
     members: [
-      { member_id: PARTNER_ID, employment_status: 'self_employed', monthly_salary_minor: 250_000, income_protection_monthly_minor: 0 },
+      {
+        member_id: PARTNER_ID,
+        employment_status: 'self_employed',
+        monthly_salary_minor: 250_000,
+        income_protection_monthly_minor: 0,
+      },
     ],
   },
-  emergency_fund: { emergency_savings_minor: 900_000, monthly_expenses_minor: 300_000, has_high_interest_debt: false, high_interest_debt_balance_minor: 0 },
-  retirement: { current_age: 40, target_retirement_age: 65, pension_balance_minor: 0, monthly_contribution_minor: 0, target_retirement_income_minor: 0, expected_annual_growth_pct: 5 },
+  emergency_fund: {
+    emergency_savings_minor: 900_000,
+    monthly_expenses_minor: 300_000,
+    has_high_interest_debt: false,
+    high_interest_debt_balance_minor: 0,
+  },
+  retirement: {
+    current_age: 40,
+    target_retirement_age: 65,
+    pension_balance_minor: 0,
+    monthly_contribution_minor: 0,
+    target_retirement_income_minor: 0,
+    expected_annual_growth_pct: 5,
+  },
   education_funds: [
-    { child_name: 'Nihaan Kumar', child_age: 10, current_savings_minor: 200_000, target_savings_minor: 2_000_000, years_remaining: 8 },
-    { child_name: 'Tanvi', child_age: 6, current_savings_minor: 100_000, target_savings_minor: 1_000_000, years_remaining: 12, member_id: 'other-child' },
+    {
+      child_name: 'Nihaan Kumar',
+      child_age: 10,
+      current_savings_minor: 200_000,
+      target_savings_minor: 2_000_000,
+      years_remaining: 8,
+    },
+    {
+      child_name: 'Tanvi',
+      child_age: 6,
+      current_savings_minor: 100_000,
+      target_savings_minor: 1_000_000,
+      years_remaining: 12,
+      member_id: 'other-child',
+    },
   ],
   policies: [
-    { type: 'life', provider: 'Aviva', coverage_amount_minor: 25_000_000, monthly_premium_minor: 4_000, member_id: ORG_ID },
-    { type: 'car', provider: 'Direct Line', coverage_amount_minor: 0, monthly_premium_minor: 5_000 }, // household — no member
-    { type: 'health', provider: 'Bupa', coverage_amount_minor: 0, monthly_premium_minor: 12_000, member_id: PARTNER_ID, renewal_date: '2026-12-01' },
+    {
+      type: 'life',
+      provider: 'Aviva',
+      coverage_amount_minor: 25_000_000,
+      monthly_premium_minor: 4_000,
+      member_id: ORG_ID,
+    },
+    {
+      type: 'car',
+      provider: 'Direct Line',
+      coverage_amount_minor: 0,
+      monthly_premium_minor: 5_000,
+    }, // household — no member
+    {
+      type: 'health',
+      provider: 'Bupa',
+      coverage_amount_minor: 0,
+      monthly_premium_minor: 12_000,
+      member_id: PARTNER_ID,
+      renewal_date: '2026-12-01',
+    },
   ],
 }
 
 function matchFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([k, v]) => {
+    if (k === '$nor') return !(v as Record<string, unknown>[]).some((c) => matchFilter(doc, c))
     if (k === '$or') return (v as Record<string, unknown>[]).some((c) => matchFilter(doc, c))
     if (v && typeof v === 'object' && '$in' in (v as Record<string, unknown>))
       return ((v as { $in: unknown[] }).$in as unknown[]).includes(resolveKey(doc, k))
@@ -58,24 +107,39 @@ function matchFilter(doc: Record<string, unknown>, filter: Record<string, unknow
 
 // Minimal $set/$setOnInsert/$unset writer — enough for member_nudges'
 // reconcile upserts.
-function applyUpdate(doc: Record<string, unknown>, update: Record<string, unknown>, inserting: boolean) {
-  const set = { ...(inserting ? (update['$setOnInsert'] as Record<string, unknown> | undefined) : {}), ...(update['$set'] as Record<string, unknown> | undefined) }
+function applyUpdate(
+  doc: Record<string, unknown>,
+  update: Record<string, unknown>,
+  inserting: boolean,
+) {
+  const set = {
+    ...(inserting ? (update['$setOnInsert'] as Record<string, unknown> | undefined) : {}),
+    ...(update['$set'] as Record<string, unknown> | undefined),
+  }
   for (const [k, v] of Object.entries(set)) doc[k] = v
-  for (const k of Object.keys((update['$unset'] as Record<string, unknown> | undefined) ?? {})) delete doc[k]
+  for (const k of Object.keys((update['$unset'] as Record<string, unknown> | undefined) ?? {}))
+    delete doc[k]
 }
 
 // Supports the dotted keys used in insight filters ('feature_snapshot.member_id').
 function resolveKey(doc: Record<string, unknown>, key: string): unknown {
-  return key.split('.').reduce<unknown>((acc, part) => (acc as Record<string, unknown>)?.[part], doc)
+  return key
+    .split('.')
+    .reduce<unknown>((acc, part) => (acc as Record<string, unknown>)?.[part], doc)
 }
 
 function col(store: Record<string, unknown>[]) {
   return {
-    findOne: async (filter: Record<string, unknown> = {}) => store.find((d) => matchFilter(d, filter)) ?? null,
+    findOne: async (filter: Record<string, unknown> = {}) =>
+      store.find((d) => matchFilter(d, filter)) ?? null,
     find: (filter: Record<string, unknown> = {}, _opts?: unknown) => ({
       toArray: async () => store.filter((d) => matchFilter(d, filter)),
     }),
-    updateOne: async (filter: Record<string, unknown>, update: Record<string, unknown>, opts?: { upsert?: boolean }) => {
+    updateOne: async (
+      filter: Record<string, unknown>,
+      update: Record<string, unknown>,
+      opts?: { upsert?: boolean },
+    ) => {
       const doc = store.find((d) => matchFilter(d, filter))
       if (doc) {
         applyUpdate(doc, update, false)
@@ -83,7 +147,8 @@ function col(store: Record<string, unknown>[]) {
       }
       if (opts?.upsert) {
         const fresh: Record<string, unknown> = {}
-        for (const [k, v] of Object.entries(filter)) if (!k.startsWith('$') && typeof v !== 'object') fresh[k] = v
+        for (const [k, v] of Object.entries(filter))
+          if (!k.startsWith('$') && typeof v !== 'object') fresh[k] = v
         applyUpdate(fresh, update, true)
         store.push(fresh)
         return { modifiedCount: 0, upsertedCount: 1 }
@@ -92,7 +157,11 @@ function col(store: Record<string, unknown>[]) {
     },
     updateMany: async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
       let n = 0
-      for (const d of store) if (matchFilter(d, filter)) { applyUpdate(d, update, false); n++ }
+      for (const d of store)
+        if (matchFilter(d, filter)) {
+          applyUpdate(d, update, false)
+          n++
+        }
       return { modifiedCount: n }
     },
     createIndex: async () => ({}),
@@ -128,9 +197,32 @@ async function buildApp(tenantId = TENANT) {
 describe('GET /family/members/:id/twin', () => {
   beforeEach(() => {
     members = [
-      { id: ORG_ID, name: 'Balu Kumar', email: 'b@x.com', role: 'organizer', status: 'active', joined_at: '2026-01-01', date_of_birth: '1985-06-15' },
-      { id: PARTNER_ID, name: 'Sudha Kumar', email: 's@x.com', role: 'adult', status: 'active', joined_at: '2026-01-02' },
-      { id: CHILD_ID, name: 'Nihaan Kumar', email: '', role: 'child', status: 'pending', joined_at: '2026-01-03', date_of_birth: '2016-03-01' },
+      {
+        id: ORG_ID,
+        name: 'Balu Kumar',
+        email: 'b@x.com',
+        role: 'organizer',
+        status: 'active',
+        joined_at: '2026-01-01',
+        date_of_birth: '1985-06-15',
+      },
+      {
+        id: PARTNER_ID,
+        name: 'Sudha Kumar',
+        email: 's@x.com',
+        role: 'adult',
+        status: 'active',
+        joined_at: '2026-01-02',
+      },
+      {
+        id: CHILD_ID,
+        name: 'Nihaan Kumar',
+        email: '',
+        role: 'child',
+        status: 'pending',
+        joined_at: '2026-01-03',
+        date_of_birth: '2016-03-01',
+      },
     ]
     profileDoc = { ...PROFILE }
     insights = []
@@ -145,9 +237,33 @@ describe('GET /family/members/:id/twin', () => {
 
   it('assembles the organizer’s twin — household earner fields, attributed policies, member insights', async () => {
     insights = [
-      { id: 'i1', detector_id: 'family_protection_gap', rule_id: 'no_income_protection', hypothesis: 'h', confidence: 0.8, state: 'identified', feature_snapshot: { member_id: ORG_ID } },
-      { id: 'i2', detector_id: 'family_protection_gap', rule_id: 'other', hypothesis: 'h2', confidence: 0.7, state: 'identified', feature_snapshot: { member_id: PARTNER_ID } },
-      { id: 'i3', detector_id: 'family_protection_gap', rule_id: 'old', hypothesis: 'h3', confidence: 0.7, state: 'dismissed', feature_snapshot: { member_id: ORG_ID } },
+      {
+        id: 'i1',
+        detector_id: 'family_protection_gap',
+        rule_id: 'no_income_protection',
+        hypothesis: 'h',
+        confidence: 0.8,
+        state: 'identified',
+        feature_snapshot: { member_id: ORG_ID },
+      },
+      {
+        id: 'i2',
+        detector_id: 'family_protection_gap',
+        rule_id: 'other',
+        hypothesis: 'h2',
+        confidence: 0.7,
+        state: 'identified',
+        feature_snapshot: { member_id: PARTNER_ID },
+      },
+      {
+        id: 'i3',
+        detector_id: 'family_protection_gap',
+        rule_id: 'old',
+        hypothesis: 'h3',
+        confidence: 0.7,
+        state: 'dismissed',
+        feature_snapshot: { member_id: ORG_ID },
+      },
     ]
     const app = await buildApp()
     const res = await app.inject({ method: 'GET', url: `/family/members/${ORG_ID}/twin` })
@@ -156,7 +272,10 @@ describe('GET /family/members/:id/twin', () => {
     expect(body.member.name).toBe('Balu Kumar')
     expect(body.member.age).toBeGreaterThanOrEqual(40)
     // Organizer falls back to household-level earner fields
-    expect(body.financial.earner).toMatchObject({ employment_status: 'employed', monthly_salary_minor: 600_000 })
+    expect(body.financial.earner).toMatchObject({
+      employment_status: 'employed',
+      monthly_salary_minor: 600_000,
+    })
     expect(body.financial.policies).toHaveLength(1)
     expect(body.financial.policies[0].provider).toBe('Aviva')
     // Only open, member-attributed insights
@@ -164,7 +283,11 @@ describe('GET /family/members/:id/twin', () => {
     // PRD-118 member readiness: protection 100 (IP on file + attributed
     // Aviva life cover ≥ need), retirement null (no target set), estate 0
     // (no vault docs in this mock) → (100×40 + 0×10)/50 = 80.
-    expect(body.readiness.components.map((c: { key: string }) => c.key)).toEqual(['protection', 'retirement', 'estate'])
+    expect(body.readiness.components.map((c: { key: string }) => c.key)).toEqual([
+      'protection',
+      'retirement',
+      'estate',
+    ])
     expect(body.readiness.score).toBe(80)
     expect(body.has_live_data).toBe(true)
     await app.close()
@@ -174,12 +297,17 @@ describe('GET /family/members/:id/twin', () => {
     const app = await buildApp()
     const res = await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/twin` })
     const body = res.json()
-    expect(body.financial.earner).toMatchObject({ employment_status: 'self_employed', monthly_salary_minor: 250_000 })
+    expect(body.financial.earner).toMatchObject({
+      employment_status: 'self_employed',
+      monthly_salary_minor: 250_000,
+    })
     expect(body.financial.policies.map((p: { provider: string }) => p.provider)).toEqual(['Bupa'])
     expect(body.financial.education_funds).toHaveLength(0)
     // Employed earner with no income protection and no life policy —
     // their own protection component reads 0, not the household's.
-    expect(body.readiness.components.find((c: { key: string }) => c.key === 'protection').score).toBe(0)
+    expect(
+      body.readiness.components.find((c: { key: string }) => c.key === 'protection').score,
+    ).toBe(0)
     await app.close()
   })
 
@@ -208,7 +336,12 @@ describe('GET /family/members/:id/twin', () => {
     const res = await app.inject({ method: 'GET', url: `/family/members/${ORG_ID}/twin` })
     const body = res.json()
     expect(body.has_live_data).toBe(false)
-    expect(body.financial).toMatchObject({ earner: null, policies: [], education_funds: [], insights: [] })
+    expect(body.financial).toMatchObject({
+      earner: null,
+      policies: [],
+      education_funds: [],
+      insights: [],
+    })
     await app.close()
   })
 
@@ -223,9 +356,32 @@ describe('GET /family/members/:id/twin', () => {
 describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
   beforeEach(() => {
     members = [
-      { id: ORG_ID, name: 'Balu Kumar', email: 'b@x.com', role: 'organizer', status: 'active', joined_at: '2026-01-01', date_of_birth: '1985-06-15' },
-      { id: PARTNER_ID, name: 'Sudha Kumar', email: 's@x.com', role: 'adult', status: 'active', joined_at: '2026-01-02' },
-      { id: CHILD_ID, name: 'Nihaan Kumar', email: '', role: 'child', status: 'pending', joined_at: '2026-01-03', date_of_birth: '2016-03-01' },
+      {
+        id: ORG_ID,
+        name: 'Balu Kumar',
+        email: 'b@x.com',
+        role: 'organizer',
+        status: 'active',
+        joined_at: '2026-01-01',
+        date_of_birth: '1985-06-15',
+      },
+      {
+        id: PARTNER_ID,
+        name: 'Sudha Kumar',
+        email: 's@x.com',
+        role: 'adult',
+        status: 'active',
+        joined_at: '2026-01-02',
+      },
+      {
+        id: CHILD_ID,
+        name: 'Nihaan Kumar',
+        email: '',
+        role: 'child',
+        status: 'pending',
+        joined_at: '2026-01-03',
+        date_of_birth: '2016-03-01',
+      },
     ]
     profileDoc = { ...PROFILE }
     insights = []
@@ -233,10 +389,21 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
 
   it('returns a redacted youth projection — percentages, never minor amounts', async () => {
     insights = [
-      { id: 'i1', detector_id: 'family_education_shortfall', rule_id: 'r', hypothesis: 'gap', confidence: 0.8, state: 'identified', feature_snapshot: { member_id: CHILD_ID } },
+      {
+        id: 'i1',
+        detector_id: 'family_education_shortfall',
+        rule_id: 'r',
+        hypothesis: 'gap',
+        confidence: 0.8,
+        state: 'identified',
+        feature_snapshot: { member_id: CHILD_ID },
+      },
     ]
     const app = await buildApp()
-    const res = await app.inject({ method: 'GET', url: `/family/members/${CHILD_ID}/twin?mode=youth` })
+    const res = await app.inject({
+      method: 'GET',
+      url: `/family/members/${CHILD_ID}/twin?mode=youth`,
+    })
     expect(res.statusCode).toBe(200)
     const body = res.json()
 
@@ -249,7 +416,12 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
 
     // The redaction is the point: nothing in the payload carries money,
     // earner data, policies, or insight copy.
-    expect(body.financial).toEqual({ earner: null, policies: [], education_funds: [], insights: [] })
+    expect(body.financial).toEqual({
+      earner: null,
+      policies: [],
+      education_funds: [],
+      insights: [],
+    })
     expect(body.readiness).toBeNull()
     // No minor-unit fields or raw savings figures anywhere in the payload.
     const raw = JSON.stringify(body)
@@ -267,7 +439,10 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
   it('teen band gets the teen curriculum — server-side banding, not a client pick', async () => {
     members[2]!['date_of_birth'] = '2011-05-01' // ~15 → teen band
     const app = await buildApp()
-    const res = await app.inject({ method: 'GET', url: `/family/members/${CHILD_ID}/twin?mode=youth` })
+    const res = await app.inject({
+      method: 'GET',
+      url: `/family/members/${CHILD_ID}/twin?mode=youth`,
+    })
     const body = res.json()
     expect(body.youth.age_band).toBe('teen')
     expect(body.youth.lessons.map((l: { id: string }) => l.id)).toContain('compounding')
@@ -276,7 +451,10 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
 
   it('400s youth mode on an adult member rather than silently leaking the full payload', async () => {
     const app = await buildApp()
-    const res = await app.inject({ method: 'GET', url: `/family/members/${ORG_ID}/twin?mode=youth` })
+    const res = await app.inject({
+      method: 'GET',
+      url: `/family/members/${ORG_ID}/twin?mode=youth`,
+    })
     expect(res.statusCode).toBe(400)
     await app.close()
   })
@@ -284,7 +462,10 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
   it('adult-role member under 18 still gets youth treatment (DOB wins over role)', async () => {
     members[1]!['date_of_birth'] = '2011-05-01' // partner, ~15
     const app = await buildApp()
-    const res = await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/twin?mode=youth` })
+    const res = await app.inject({
+      method: 'GET',
+      url: `/family/members/${PARTNER_ID}/twin?mode=youth`,
+    })
     expect(res.statusCode).toBe(200)
     expect(res.json().youth.age_band).toBe('teen')
     await app.close()
@@ -294,9 +475,32 @@ describe('GET /family/members/:id/twin?mode=youth (PRD-124)', () => {
 describe('GET /family/members/:id/agent (PRD-126)', () => {
   beforeEach(() => {
     members = [
-      { id: ORG_ID, name: 'Balu Kumar', email: 'b@x.com', role: 'organizer', status: 'active', joined_at: '2026-01-01', date_of_birth: '1985-06-15' },
-      { id: PARTNER_ID, name: 'Sudha Kumar', email: 's@x.com', role: 'adult', status: 'active', joined_at: '2026-01-02' },
-      { id: CHILD_ID, name: 'Nihaan Kumar', email: '', role: 'child', status: 'pending', joined_at: '2026-01-03', date_of_birth: '2016-03-01' },
+      {
+        id: ORG_ID,
+        name: 'Balu Kumar',
+        email: 'b@x.com',
+        role: 'organizer',
+        status: 'active',
+        joined_at: '2026-01-01',
+        date_of_birth: '1985-06-15',
+      },
+      {
+        id: PARTNER_ID,
+        name: 'Sudha Kumar',
+        email: 's@x.com',
+        role: 'adult',
+        status: 'active',
+        joined_at: '2026-01-02',
+      },
+      {
+        id: CHILD_ID,
+        name: 'Nihaan Kumar',
+        email: '',
+        role: 'child',
+        status: 'pending',
+        joined_at: '2026-01-03',
+        date_of_birth: '2016-03-01',
+      },
     ]
     profileDoc = { ...PROFILE }
     insights = []
@@ -304,7 +508,16 @@ describe('GET /family/members/:id/agent (PRD-126)', () => {
 
   it('synthesizes prioritized nudges — member insights first, then attention, then progress', async () => {
     insights = [
-      { id: 'i1', detector_id: 'family_protection_gap', rule_id: 'no_income_protection', hypothesis: 'missing_income_protection', reasoning: 'Partner has no income protection on file', confidence: 0.8, state: 'identified', feature_snapshot: { member_id: PARTNER_ID } },
+      {
+        id: 'i1',
+        detector_id: 'family_protection_gap',
+        rule_id: 'no_income_protection',
+        hypothesis: 'missing_income_protection',
+        reasoning: 'Partner has no income protection on file',
+        confidence: 0.8,
+        state: 'identified',
+        feature_snapshot: { member_id: PARTNER_ID },
+      },
     ]
     const app = await buildApp()
     const res = await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
@@ -318,7 +531,9 @@ describe('GET /family/members/:id/agent (PRD-126)', () => {
     expect(kinds[0]).toBe('insight')
     expect(kinds).toContain('attention')
     expect(body.nudges[0].source.insight_id).toBe('i1')
-    const protection = body.nudges.find((n: { source?: { component?: string } }) => n.source?.component === 'protection')
+    const protection = body.nudges.find(
+      (n: { source?: { component?: string } }) => n.source?.component === 'protection',
+    )
     expect(protection.title).toMatch(/protection/i)
     await app.close()
   })
@@ -362,9 +577,32 @@ describe('GET /family/members/:id/agent (PRD-126)', () => {
 describe('member nudge persistence (PRD-127)', () => {
   beforeEach(() => {
     members = [
-      { id: ORG_ID, name: 'Balu Kumar', email: 'b@x.com', role: 'organizer', status: 'active', joined_at: '2026-01-01', date_of_birth: '1985-06-15' },
-      { id: PARTNER_ID, name: 'Sudha Kumar', email: 's@x.com', role: 'adult', status: 'active', joined_at: '2026-01-02' },
-      { id: CHILD_ID, name: 'Nihaan Kumar', email: '', role: 'child', status: 'pending', joined_at: '2026-01-03', date_of_birth: '2016-03-01' },
+      {
+        id: ORG_ID,
+        name: 'Balu Kumar',
+        email: 'b@x.com',
+        role: 'organizer',
+        status: 'active',
+        joined_at: '2026-01-01',
+        date_of_birth: '1985-06-15',
+      },
+      {
+        id: PARTNER_ID,
+        name: 'Sudha Kumar',
+        email: 's@x.com',
+        role: 'adult',
+        status: 'active',
+        joined_at: '2026-01-02',
+      },
+      {
+        id: CHILD_ID,
+        name: 'Nihaan Kumar',
+        email: '',
+        role: 'child',
+        status: 'pending',
+        joined_at: '2026-01-03',
+        date_of_birth: '2016-03-01',
+      },
     ]
     profileDoc = { ...PROFILE }
     insights = []
@@ -417,7 +655,9 @@ describe('member nudge persistence (PRD-127)', () => {
 
   it('dismissal persists — the nudge leaves the surface and stays gone while the evidence stands', async () => {
     const app = await buildApp()
-    const first = (await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })).json()
+    const first = (
+      await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
+    ).json()
     const target = first.nudges[0]
     const res = await app.inject({
       method: 'POST',
@@ -426,25 +666,42 @@ describe('member nudge persistence (PRD-127)', () => {
     expect(res.statusCode).toBe(200)
     expect(nudges.find((n) => n.id === target.id)?.status).toBe('dismissed')
 
-    const second = (await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })).json()
+    const second = (
+      await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
+    ).json()
     expect(second.nudges.map((n: { id: string }) => n.id)).not.toContain(target.id)
     // Still exactly one row — no resurrection, no duplicate.
-    expect(nudges.filter((n) => n.dedupe_key === nudges.find((x) => x.id === target.id)?.dedupe_key)).toHaveLength(1)
+    expect(
+      nudges.filter((n) => n.dedupe_key === nudges.find((x) => x.id === target.id)?.dedupe_key),
+    ).toHaveLength(1)
     await app.close()
   })
 
   it('a nudge whose evidence disappears resolves itself on the next read', async () => {
     insights = [
-      { id: 'i1', detector_id: 'family_protection_gap', rule_id: 'no_income_protection', hypothesis: 'h', reasoning: 'r', confidence: 0.8, state: 'identified', feature_snapshot: { member_id: PARTNER_ID } },
+      {
+        id: 'i1',
+        detector_id: 'family_protection_gap',
+        rule_id: 'no_income_protection',
+        hypothesis: 'h',
+        reasoning: 'r',
+        confidence: 0.8,
+        state: 'identified',
+        feature_snapshot: { member_id: PARTNER_ID },
+      },
     ]
     const app = await buildApp()
-    const first = (await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })).json()
+    const first = (
+      await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
+    ).json()
     const insightNudge = first.nudges.find((n: { kind: string }) => n.kind === 'insight')
     expect(insightNudge).toBeTruthy()
 
     // The insight resolves — the nudge must retire itself, not linger.
     insights = []
-    const second = (await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })).json()
+    const second = (
+      await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
+    ).json()
     expect(second.nudges.map((n: { id: string }) => n.id)).not.toContain(insightNudge.id)
     expect(nudges.find((n) => n.id === insightNudge.id)?.status).toBe('resolved')
     await app.close()
@@ -452,7 +709,9 @@ describe('member nudge persistence (PRD-127)', () => {
 
   it('404s dismissing a nudge that belongs to a different member', async () => {
     const app = await buildApp()
-    const partner = (await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })).json()
+    const partner = (
+      await app.inject({ method: 'GET', url: `/family/members/${PARTNER_ID}/agent` })
+    ).json()
     const res = await app.inject({
       method: 'POST',
       url: `/family/members/${ORG_ID}/agent/nudges/${partner.nudges[0].id}/dismiss`,

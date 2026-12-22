@@ -25,6 +25,7 @@ import { listInsightAttributions, recordInsightAction } from '../insights/insigh
 import type { PolicyType } from '../ocr/profile-mapping.js'
 import { confirmedFields, loadCandidates } from '../extraction/pipeline.js'
 import { isHouseholdEditor } from '../family/family-permissions.js'
+import { insightVisibilityFor } from '../family/insight-visibility.js'
 import { boundedQueryInt } from '../lib/query-int.js'
 
 const log = createLogger({ service: 'family-inbox', version: '0.0.0' })
@@ -281,7 +282,7 @@ export function registerFamilyInboxRoutes(
 
   // ── GET /inbox ──────────────────────────────────────────────────────────
   fastify.get<{ Querystring: { limit?: string; unread_only?: string } }>('/inbox', async (req) => {
-    const { tenant_id } = req.authContext
+    const { tenant_id, user_id } = req.authContext
     const limit = boundedQueryInt(req.query.limit, { fallback: 50, min: 1, max: 100 })
     const unreadOnly = req.query.unread_only === 'true'
 
@@ -301,7 +302,11 @@ export function registerFamilyInboxRoutes(
     const insightDocs = unreadOnly
       ? []
       : await getTenantCollection<Record<string, unknown>>(db, 'insights', tenant_id)
-          .find({ detector_id: { $regex: '^family_' }, state: { $in: ['identified', 'sent'] } })
+          .find({
+            detector_id: { $regex: '^family_' },
+            state: { $in: ['identified', 'sent'] },
+            ...(await insightVisibilityFor(db, tenant_id, user_id)),
+          })
           .sort({ created_at: -1 })
           .limit(limit)
           .toArray()

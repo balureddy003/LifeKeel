@@ -35,11 +35,7 @@ import { getAuditLogger } from '../audit/audit-log.js'
 import { recordPaymentFailure, recordWebhookError } from './metrics.js'
 import { recordLedgerEntry, getLedgerHistory, reconcileCredits } from '../billing/credit-ledger.js'
 import { sendBillingAlert } from '../billing/billing-alerts.js'
-
-function adminAuthorized(headers: Record<string, unknown>): boolean {
-  const expected = process.env['LIFEKEEL_ADMIN_KEY']
-  return Boolean(expected && headers['x-lifekeel-admin-key'] === expected)
-}
+import { adminKeyPresented } from '../security/secrets.js'
 
 // ── Webhook idempotency ──────────────────────────────────────────────────────
 //
@@ -1205,7 +1201,7 @@ export function registerBillingRoutes(
   app.post<{ Params: { id: string }; Body: { credits: number; reason: string } }>(
     '/admin/tenants/:id/credits',
     async (req, reply) => {
-      if (!adminAuthorized(req.headers)) {
+      if (!adminKeyPresented(req.headers)) {
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
@@ -1263,7 +1259,7 @@ export function registerBillingRoutes(
   app.put<{ Params: { id: string }; Body: { outcome_price: number } }>(
     '/admin/tenants/:id/outcome-price',
     async (req, reply) => {
-      if (!adminAuthorized(req.headers)) {
+      if (!adminKeyPresented(req.headers)) {
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
@@ -1288,7 +1284,7 @@ export function registerBillingRoutes(
   app.post<{ Params: { id: string }; Body: { event_id: string; reason: string } }>(
     '/admin/tenants/:id/credits/reverse',
     async (req, reply) => {
-      if (!adminAuthorized(req.headers)) {
+      if (!adminKeyPresented(req.headers)) {
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
@@ -1348,7 +1344,7 @@ export function registerBillingRoutes(
   app.get<{ Params: { id: string } }>(
     '/admin/tenants/:id/credits/reconcile',
     async (req, reply) => {
-      if (!adminAuthorized(req.headers)) {
+      if (!adminKeyPresented(req.headers)) {
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
