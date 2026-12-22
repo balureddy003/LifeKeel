@@ -447,8 +447,13 @@ describe('router: dead devices and the email floor (real MongoDB)', () => {
   })
 
   describe('daily digest', () => {
-    const queue = () =>
-      db.collection('digest_queue').insertOne({ tenant_id: T, sent: false, insight: { id: 'i1' } })
+    const queue = (daysAgo = 0) =>
+      db.collection('digest_queue').insertOne({
+        tenant_id: T,
+        sent: false,
+        insight: { id: 'i1' },
+        queued_at: new Date(Date.now() - daysAgo * 86_400_000),
+      })
     const roster = () =>
       db.collection('family_groups').insertOne({
         tenant_id: T,
@@ -480,6 +485,14 @@ describe('router: dead devices and the email floor (real MongoDB)', () => {
       expect((await router.sendDigest(T))?.success).toBe(true)
       await router.sendDigest(T)
       expect(sentTo).toEqual(['org@x.test'])
+    })
+
+    it('leaves an old backlog unsent', async () => {
+      await roster()
+      await queue(30)
+      const { router, sentTo } = digestRouter()
+      expect(await router.sendDigest(T)).toBeNull()
+      expect(sentTo).toEqual([])
     })
 
     it('goes out without a preferences row, but not when alerts are turned off', async () => {

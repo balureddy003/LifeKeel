@@ -105,6 +105,8 @@ export function isInQuietHours(prefs: DeliveryPreferences, now: Date): boolean {
   return hour >= start && hour < end
 }
 
+const DIGEST_MAX_AGE_MS = 7 * 86_400_000
+
 export class DeliveryRouter {
   private readonly db: Db
   private readonly signingSecret: string
@@ -1180,7 +1182,13 @@ export class DeliveryRouter {
 
     const queued = (await this.db
       .collection('digest_queue')
-      .find({ tenant_id: tenantId, sent: false })
+      // Anything older is no longer news. Digests went unsent for a long time,
+      // and that backlog must not arrive as one email of "new" insights.
+      .find({
+        tenant_id: tenantId,
+        sent: false,
+        queued_at: { $gte: new Date(Date.now() - DIGEST_MAX_AGE_MS) },
+      })
       .toArray()) as Array<{ insight: Record<string, unknown>; _id: unknown }>
 
     if (queued.length === 0) return null
