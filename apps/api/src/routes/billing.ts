@@ -16,7 +16,7 @@
  * - Billing audit trail
  */
 
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { Db } from 'mongodb'
 import Stripe from 'stripe'
 import { TERMINAL_TENANT_STATUSES } from '../billing/cancel-on-delete.js'
@@ -36,6 +36,15 @@ import { recordPaymentFailure, recordWebhookError } from './metrics.js'
 import { recordLedgerEntry, getLedgerHistory, reconcileCredits } from '../billing/credit-ledger.js'
 import { sendBillingAlert } from '../billing/billing-alerts.js'
 import { adminKeyPresented } from '../security/secrets.js'
+import { isHouseholdEditor } from '../family/family-permissions.js'
+import {
+  isMissingInStripe,
+  invoicePlan,
+  invoiceSubscriptionId,
+  stripeId,
+  tenantForInvoice,
+  tenantForSubscription,
+} from '../billing/stripe-tenant.js'
 
 // ── Webhook idempotency ──────────────────────────────────────────────────────
 //
@@ -105,6 +114,14 @@ async function claimWebhookEvent(
 /** Webhook writes never touch a tenant that is being or has been deleted (R09). */
 const LIVE_TENANT = { status: { $nin: [...TERMINAL_TENANT_STATUSES] } }
 
+/**
+ * An operator suspended this household (`suspended_at`). Payment events must not
+ * lift that; a suspension from unpaid bills has no `suspended_at` and does lift.
+ */
+function heldByOperator(tenant: Record<string, unknown> | null): boolean {
+  return tenant?.['status'] === 'suspended' && tenant['suspended_at'] != null
+}
+
 // ── Promo code rate limiting (M8) ────────────────────────────────────────────
 //
 // Track failed redemption attempts per tenant to prevent brute-force guessing.
@@ -146,6 +163,20 @@ async function checkPromoRateLimit(db: Db, tenantId: string): Promise<boolean> {
   return true
 }
 
+/** Where Stripe sends people back to. The plan page is the only billing page. */
+function planPageUrl(query = ''): string {
+  return `${process.env['LIFEKEEL_URL'] ?? 'http://localhost:3002'}/upgrade${query}`
+}
+
+/** A redirect target from the request body, or the default when it isn't a web address. */
+function redirectUrl(requested: unknown, fallback: string): string {
+  return typeof requested === 'string' && /^https?:\/\//i.test(requested) ? requested : fallback
+}
+
+const PLAN_ACCESS_DENIED = {
+  error: 'Only your family organizer, or an adult they let edit, can change the plan',
+}
+
 export function registerBillingRoutes(
   app: FastifyInstance,
   db: Db,
@@ -166,6 +197,14 @@ export function registerBillingRoutes(
     .createIndex({ tenant_id: 1, attempted_at: 1 })
     .catch(() => {})
 
+  const mayManagePlan = (req: FastifyRequest): Promise<boolean> =>
+    isHouseholdEditor(
+      db,
+      req.authContext?.tenant_id ?? '',
+      req.authContext?.user_id ?? '',
+      req.authContext?.roles,
+    )
+
   /**
    * POST /billing/checkout
    * Creates a Stripe checkout session for plan subscription.
@@ -174,7 +213,6 @@ export function registerBillingRoutes(
   app.post<{
     Body: {
       plan: Plan
-      app?: 'family' | 'studio'
       success_url?: string
       cancel_url?: string
       interval?: 'month' | 'year'
@@ -184,8 +222,8 @@ export function registerBillingRoutes(
       return reply.status(501).send({ error: 'Stripe not configured' })
     }
 
-    const { plan, app: originApp, success_url, cancel_url } = req.body
-    const interval = req.body.interval === 'year' ? 'year' : 'month'
+    const { plan, success_url, cancel_url, interval: requestedInterval } = req.body ?? {}
+    const interval = requestedInterval === 'year' ? 'year' : 'month'
     const tenant_id = req.authContext?.tenant_id
 
     if (!tenant_id) {
@@ -205,6 +243,8 @@ export function registerBillingRoutes(
       return reply.status(400).send({ error: `The ${plan} plan isn't available for purchase` })
     }
 
+    if (!(await mayManagePlan(req))) return reply.status(403).send(PLAN_ACCESS_DENIED)
+
     const tenant = await db.collection('tenants').findOne({ tenant_id })
     if (!tenant) {
       return reply.status(404).send({ error: 'Tenant not found' })
@@ -222,9 +262,15 @@ export function registerBillingRoutes(
       try {
         const existing = await stripe.subscriptions.retrieve(storedSubId)
         liveInStripe = existing.status !== 'canceled' && existing.status !== 'incomplete_expired'
-      } catch {
-        // Retrieve failed (deleted upstream, wrong key, network) — treat
-        // as not live rather than blocking the user from ever resubscribing.
+      } catch (error) {
+        // Only "no such subscription" means it is gone. A timeout or a bad
+        // key says nothing about it, and guessing "gone" bills the family twice.
+        if (!isMissingInStripe(error)) {
+          app.log.error(error)
+          return reply
+            .status(502)
+            .send({ error: "We couldn't check your current plan. Try again shortly." })
+        }
       }
       if (liveInStripe) {
         return reply.status(409).send({
@@ -234,7 +280,10 @@ export function registerBillingRoutes(
       }
       await db
         .collection('tenants')
-        .updateOne({ tenant_id }, { $unset: { stripe_subscription_id: '' } })
+        .updateOne(
+          { tenant_id, stripe_subscription_id: storedSubId },
+          { $unset: { stripe_subscription_id: '' } },
+        )
     }
 
     // M6: Resolve price ID based on tenant's billing currency
@@ -254,19 +303,6 @@ export function registerBillingRoutes(
       return reply.status(503).send({ error: 'Billing is not set up for this plan yet' })
     }
 
-    const appUrl =
-      originApp === 'family'
-        ? (process.env['LIFEKEEL_URL'] ?? 'http://localhost:3002')
-        : (process.env['STUDIO_URL'] ?? 'http://localhost:3000')
-    const defaultSuccessUrl =
-      originApp === 'family'
-        ? `${appUrl}/upgrade?success=true`
-        : `${appUrl}/settings/billing?success=true`
-    const defaultCancelUrl =
-      originApp === 'family'
-        ? `${appUrl}/upgrade?canceled=true`
-        : `${appUrl}/settings/billing?canceled=true`
-
     try {
       const session = await stripe.checkout.sessions.create({
         payment_method_types: ['card'],
@@ -277,8 +313,8 @@ export function registerBillingRoutes(
           },
         ],
         mode: 'subscription',
-        success_url: success_url || defaultSuccessUrl,
-        cancel_url: cancel_url || defaultCancelUrl,
+        success_url: redirectUrl(success_url, planPageUrl('?success=true')),
+        cancel_url: redirectUrl(cancel_url, planPageUrl('?canceled=true')),
         // Reuse the existing Stripe customer when there is one — passing
         // only customer_email mints a duplicate customer per checkout
         // (e.g. churn → re-subscribe).
@@ -331,11 +367,12 @@ export function registerBillingRoutes(
         return reply.status(401).send({ error: 'Authentication required' })
       }
 
-      const { pack_id, success_url, cancel_url } = req.body
+      const { pack_id, success_url, cancel_url } = req.body ?? {}
       const pack = getCreditPack(pack_id)
       if (!pack) {
         return reply.status(400).send({ error: 'Invalid credit pack' })
       }
+      if (!(await mayManagePlan(req))) return reply.status(403).send(PLAN_ACCESS_DENIED)
 
       const tenant = await db.collection('tenants').findOne({ tenant_id })
       if (!tenant) {
@@ -361,11 +398,11 @@ export function registerBillingRoutes(
                 },
               ],
           mode: 'payment',
-          success_url:
-            success_url || `${process.env['STUDIO_URL']}/settings/billing?credits=success`,
-          cancel_url:
-            cancel_url || `${process.env['STUDIO_URL']}/settings/billing?credits=canceled`,
-          customer_email: tenant.contact_email || undefined,
+          success_url: redirectUrl(success_url, planPageUrl('?credits=success')),
+          cancel_url: redirectUrl(cancel_url, planPageUrl('?canceled=true')),
+          ...(tenant['stripe_customer_id']
+            ? { customer: tenant['stripe_customer_id'] as string }
+            : { customer_email: tenant['contact_email'] || undefined }),
           metadata: {
             tenant_id,
             credit_pack_id: pack.id,
@@ -391,12 +428,14 @@ export function registerBillingRoutes(
       return reply.status(501).send({ error: 'Stripe not configured' })
     }
 
-    const { return_url } = req.body
+    const { return_url } = req.body ?? {}
     const tenant_id = req.authContext?.tenant_id
 
     if (!tenant_id) {
       return reply.status(401).send({ error: 'Authentication required' })
     }
+    // The portal can cancel the plan and shows invoices and the card on file.
+    if (!(await mayManagePlan(req))) return reply.status(403).send(PLAN_ACCESS_DENIED)
 
     const tenant = await db.collection('tenants').findOne({ tenant_id })
     if (!tenant) {
@@ -410,7 +449,7 @@ export function registerBillingRoutes(
     try {
       const session = await stripe.billingPortal.sessions.create({
         customer: tenant.stripe_customer_id,
-        return_url: return_url || `${process.env['STUDIO_URL']}/settings/billing`,
+        return_url: redirectUrl(return_url, planPageUrl()),
       })
 
       return { portal_url: session.url }
@@ -606,15 +645,30 @@ export function registerBillingRoutes(
                   ? planBilling.credits_balance
                   : Math.max(oldBalance, planBilling.credits_balance)
 
+              const customerId = stripeId(session.customer)
+              const subscriptionId = stripeId(session.subscription)
+              // Two checkouts finished in two tabs: the family now pays twice.
+              // Ending either one is a person's decision, so raise it.
+              const previousId = tenant?.['stripe_subscription_id'] as string | undefined
+              if (previousId && subscriptionId && previousId !== subscriptionId) {
+                await sendBillingAlert({
+                  title: 'Household may have two subscriptions',
+                  message: `Checkout completed with subscription ${subscriptionId} while ${previousId} was still on file. Check in Stripe whether both are live and cancel or refund one.`,
+                  severity: 'critical',
+                  tenant_id,
+                })
+              }
+
               await db.collection('tenants').updateOne(
                 { tenant_id, ...LIVE_TENANT },
                 {
                   $set: {
-                    stripe_customer_id: session.customer as string,
-                    stripe_subscription_id: session.subscription as string,
+                    ...(customerId ? { stripe_customer_id: customerId } : {}),
+                    ...(subscriptionId ? { stripe_subscription_id: subscriptionId } : {}),
                     plan,
                     quotas: PLAN_QUOTAS[plan],
-                    status: 'active',
+                    ...(heldByOperator(tenant) ? {} : { status: 'active' }),
+                    'billing.payment_failed_at': null,
                     'billing.credits_balance': newBalance,
                     'billing.credits_included': planBilling.credits_included,
                     'billing.credits_used_this_period': 0,
@@ -664,17 +718,18 @@ export function registerBillingRoutes(
             // subscription-level tenant_id metadata set at checkout —
             // covers subscriptions whose checkout.session.completed event
             // never arrived.
-            const tenant = await db.collection('tenants').findOne({
-              $or: [
-                { stripe_subscription_id: subscription.id },
-                ...(subscription.metadata?.['tenant_id']
-                  ? [{ tenant_id: subscription.metadata['tenant_id'] }]
-                  : []),
-              ],
-            })
+            const tenant = await tenantForSubscription(db, subscription)
             if (!tenant) break
 
             const updates: Record<string, unknown> = { updated_at: new Date() }
+            const paidUp = subscription.status === 'active' || subscription.status === 'trialing'
+            // Found through metadata: remember the ids, so the next checkout
+            // sees this subscription instead of starting a second one.
+            if (!tenant['stripe_subscription_id'] && paidUp) {
+              updates['stripe_subscription_id'] = subscription.id
+              const customerId = stripeId(subscription.customer)
+              if (customerId) updates['stripe_customer_id'] = customerId
+            }
             // Stripe drives dunning itself; 'past_due'/'unpaid' map onto
             // the same grace-period state invoice.payment_failed sets.
             if (
@@ -682,17 +737,23 @@ export function registerBillingRoutes(
               tenant['status'] !== 'suspended'
             ) {
               updates['status'] = 'past_due'
-              if (!tenant['billing']?.['payment_failed_at']) {
+              // An older date left from a past failure would end the grace period at once.
+              if (tenant['status'] !== 'past_due' || !tenant['billing']?.['payment_failed_at']) {
                 updates['billing.payment_failed_at'] = new Date()
               }
-            } else if (subscription.status === 'active' && tenant['status'] === 'past_due') {
-              updates['status'] = 'active'
-              updates['billing.payment_failed_at'] = null
+            } else if (paidUp && !heldByOperator(tenant)) {
+              if (tenant['status'] === 'past_due' || tenant['status'] === 'suspended') {
+                updates['status'] = 'active'
+                updates['billing.payment_failed_at'] = null
+              }
             }
             // Plan sync for subscriptions carrying the checkout metadata —
-            // covers a plan change made in the Stripe portal.
+            // covers a plan change made in the Stripe portal. Only a paid-up
+            // subscription grants a plan: an unpaid or cancelled one must not
+            // undo the downgrade.
             const metaPlan = subscription.metadata?.['plan'] as Plan | undefined
             if (
+              paidUp &&
               metaPlan &&
               metaPlan in PLAN_QUOTAS &&
               metaPlan !== 'free' &&
@@ -724,14 +785,7 @@ export function registerBillingRoutes(
 
           case 'customer.subscription.deleted': {
             const subscription = event.data.object as Stripe.Subscription
-            const tenant = await db.collection('tenants').findOne({
-              $or: [
-                { stripe_subscription_id: subscription.id },
-                ...(subscription.metadata?.['tenant_id']
-                  ? [{ tenant_id: subscription.metadata['tenant_id'] }]
-                  : []),
-              ],
-            })
+            const tenant = await tenantForSubscription(db, subscription)
 
             if (tenant) {
               // Downgrade to free plan with free-tier quotas and credits.
@@ -749,7 +803,10 @@ export function registerBillingRoutes(
                   $set: {
                     plan: 'free',
                     quotas: PLAN_QUOTAS['free'],
-                    status: 'active',
+                    ...(heldByOperator(tenant) ? {} : { status: 'active' }),
+                    'billing.payment_failed_at': null,
+                    // Stripe can deliver an older "updated" after this one.
+                    'billing.ended_subscription_id': subscription.id,
                     'billing.credits_included': PLAN_CREDITS['free'],
                     'billing.trial_expired': true,
                     'billing.churned_at': new Date(),
@@ -795,19 +852,25 @@ export function registerBillingRoutes(
             const failedReason = (invoice as { billing_reason?: string | null }).billing_reason
             if (failedReason && !failedReason.startsWith('subscription')) break
 
-            const tenant = await db.collection('tenants').findOne({
-              stripe_customer_id: invoice.customer as string,
-            })
+            const tenant = await tenantForInvoice(db, invoice)
 
             if (tenant) {
-              // H6: Record the payment failure timestamp for grace period tracking
               recordPaymentFailure(tenant.tenant_id as string)
+              // H6: the grace period runs from the first failure. Stripe retries
+              // for weeks, and each retry used to start the clock again. A
+              // household already suspended stays suspended.
+              const firstFailure =
+                tenant['status'] === 'past_due' ? tenant['billing']?.['payment_failed_at'] : null
               await db.collection('tenants').updateOne(
                 { tenant_id: tenant.tenant_id, ...LIVE_TENANT },
                 {
                   $set: {
-                    status: 'past_due',
-                    'billing.payment_failed_at': new Date(),
+                    ...(tenant['status'] === 'suspended'
+                      ? {}
+                      : {
+                          status: 'past_due',
+                          'billing.payment_failed_at': firstFailure ?? new Date(),
+                        }),
                     updated_at: new Date(),
                   },
                 },
@@ -844,13 +907,18 @@ export function registerBillingRoutes(
             const paidReason = (invoice as { billing_reason?: string | null }).billing_reason
             if (paidReason && !paidReason.startsWith('subscription')) break
 
-            const tenant = await db.collection('tenants').findOne({
-              stripe_customer_id: invoice.customer as string,
-            })
+            const tenant = await tenantForInvoice(db, invoice)
 
             if (tenant) {
-              // H1 fix: Refill credits on successful renewal
-              const plan = String(tenant['plan'] ?? 'free') as Plan
+              // H1 fix: Refill credits on successful renewal. A family that was
+              // moved to free while a payment was failing gets its plan back
+              // once this subscription is paid.
+              const storedPlan = String(tenant['plan'] ?? 'free') as Plan
+              const paidPlan =
+                tenant['stripe_subscription_id'] === invoiceSubscriptionId(invoice)
+                  ? invoicePlan(invoice)
+                  : null
+              const plan = storedPlan === 'free' && paidPlan ? paidPlan : storedPlan
               const currency = String(tenant['billing']?.['currency'] ?? 'GBP')
               const planBilling = createPlanBilling(plan, currency)
 
@@ -867,7 +935,14 @@ export function registerBillingRoutes(
                 { tenant_id: tenant.tenant_id, ...LIVE_TENANT },
                 {
                   $set: {
-                    status: 'active',
+                    ...(heldByOperator(tenant) ? {} : { status: 'active' }),
+                    ...(plan !== storedPlan
+                      ? {
+                          plan,
+                          quotas: PLAN_QUOTAS[plan],
+                          'billing.credits_included': planBilling.credits_included,
+                        }
+                      : {}),
                     'billing.credits_balance': newBalance,
                     'billing.credits_used_this_period': 0,
                     'billing.billing_period_start': planBilling.billing_period_start,
@@ -1162,6 +1237,11 @@ export function registerBillingRoutes(
       return reply.status(401).send({ error: 'Authentication required' })
     }
 
+    const { code } = req.body ?? {}
+    if (typeof code !== 'string' || !code.trim()) {
+      return reply.status(400).send({ error: 'Enter a promo code' })
+    }
+
     // M8: Rate limit check (MongoDB-backed for multi-instance safety)
     if (!(await checkPromoRateLimit(db, tenant_id))) {
       return reply
@@ -1169,7 +1249,6 @@ export function registerBillingRoutes(
         .send({ error: 'Too many promo code attempts. Please try again later.' })
     }
 
-    const { code } = req.body
     const result = await redeemPromoCode(db, tenant_id, code)
 
     if (!result.ok) {
@@ -1205,11 +1284,11 @@ export function registerBillingRoutes(
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
-      const { credits, reason } = req.body
+      const { credits, reason } = req.body ?? {}
       if (!Number.isInteger(credits) || credits === 0) {
         return reply.status(400).send({ error: 'credits must be a non-zero integer' })
       }
-      if (!reason?.trim()) {
+      if (typeof reason !== 'string' || !reason.trim()) {
         return reply.status(400).send({ error: 'reason required' })
       }
 
@@ -1263,8 +1342,12 @@ export function registerBillingRoutes(
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
-      const { outcome_price } = req.body
-      if (typeof outcome_price !== 'number' || outcome_price < 0) {
+      const { outcome_price } = req.body ?? {}
+      if (
+        typeof outcome_price !== 'number' ||
+        !Number.isFinite(outcome_price) ||
+        outcome_price < 0
+      ) {
         return reply.status(400).send({ error: 'outcome_price must be a non-negative number' })
       }
 
@@ -1288,12 +1371,17 @@ export function registerBillingRoutes(
         return reply.status(403).send({ error: 'Admin key required' })
       }
 
+      const { event_id, reason } = req.body ?? {}
+      if (typeof event_id !== 'string' || typeof reason !== 'string' || !reason.trim()) {
+        return reply.status(400).send({ error: 'event_id and reason required' })
+      }
+
       const { OutcomeCredits } = await import('../billing/outcome-credits.js')
       const outcomeCredits = new OutcomeCredits(db)
       const reversed = await outcomeCredits.reverseCharge({
         tenantId: req.params.id,
-        eventId: req.body.event_id,
-        reason: req.body.reason,
+        eventId: event_id,
+        reason,
       })
 
       if (!reversed) {
@@ -1305,8 +1393,8 @@ export function registerBillingRoutes(
         user_id: 'admin',
         action: 'billing.credit_reversed',
         resource_type: 'outcome_event',
-        resource_id: req.body.event_id,
-        metadata: { reason: req.body.reason },
+        resource_id: event_id,
+        metadata: { reason },
         ip: req.ip,
         user_agent: req.headers['user-agent'] ?? '',
         timestamp: new Date(),
@@ -1326,11 +1414,16 @@ export function registerBillingRoutes(
       return reply.status(401).send({ error: 'Authentication required' })
     }
 
+    const limit = Math.trunc(Number(req.query.limit))
+    const cursor = req.query.cursor ? new Date(req.query.cursor) : undefined
+    if (cursor && Number.isNaN(cursor.getTime())) {
+      return reply.status(400).send({ error: 'cursor must be a date' })
+    }
     const result = await getLedgerHistory(db, {
       tenantId: tenant_id,
       type: req.query.type as any,
-      limit: req.query.limit ? Number(req.query.limit) : 50,
-      cursor: req.query.cursor ? new Date(req.query.cursor) : undefined,
+      limit: limit > 0 ? Math.min(limit, 200) : 50,
+      cursor,
     })
 
     return {
