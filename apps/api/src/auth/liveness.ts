@@ -6,6 +6,13 @@
  */
 import type { Db } from 'mongodb'
 
+/**
+ * Household statuses that may hold a session. `past_due` is included: a failed
+ * card payment starts a grace period (jobs/billing-cron.ts), and the family has
+ * to be able to sign in and reach billing to fix it.
+ */
+export const LIVE_TENANT_STATUSES = ['active', 'trial', 'past_due'] as const
+
 /** Users who exist as rows but must not hold a session (R03). */
 export const INACTIVE_USER_STATUSES = new Set(['erased', 'removed'])
 
@@ -38,12 +45,12 @@ export async function checkAccountLiveness(
   ids: { tenant_id: string; user_id: string },
   opts: LivenessOptions = {},
 ): Promise<LivenessResult> {
-  const user = await db
-    .collection('users')
-    .findOne(
-      { tenant_id: ids.tenant_id, id: ids.user_id },
-      { projection: { status: 1, sessions_revoked_at: 1, registration_status: 1 } },
-    )
+  const user = await db.collection('users').findOne(
+    { tenant_id: ids.tenant_id, id: ids.user_id },
+    {
+      projection: { status: 1, sessions_revoked_at: 1, registration_status: 1, last_seen_at: 1 },
+    },
+  )
   if (!user && !opts.allowMissingUser) return { ok: false, reason: 'no_such_user' }
   if (user?.['status'] === 'suspended') return { ok: false, reason: 'user_suspended' }
   if (INACTIVE_USER_STATUSES.has(user?.['status'] as string))
@@ -64,7 +71,7 @@ export async function checkAccountLiveness(
   if (!opts.skipTenantCheck) {
     const tenant = await db.collection('tenants').findOne({
       $or: [{ tenant_id: ids.tenant_id }, { id: ids.tenant_id }],
-      status: { $in: ['active', 'trial'] },
+      status: { $in: [...LIVE_TENANT_STATUSES] },
     })
     if (!tenant) return { ok: false, reason: 'tenant_not_active' }
   }
