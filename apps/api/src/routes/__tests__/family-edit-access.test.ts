@@ -11,7 +11,7 @@ import { MongoClient, type Db } from 'mongodb'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import { registerFamilyGroupRoutes } from '../family-group.js'
 import { registerFamilyDomainRoutes } from '../family-domains.js'
-import { isHouseholdEditor } from '../../family/family-permissions.js'
+import { isHouseholdEditor, mayDeleteHousehold } from '../../family/family-permissions.js'
 
 const T = 't-edit'
 let mongod: MongoMemoryServer
@@ -135,6 +135,30 @@ describe('organizer grants edit access', () => {
     user = 'alex'
     roles = ['viewer']
     expect((await addVehicle()).statusCode).toBe(403)
+  })
+
+  it('someone made an organizer can edit on the session they already have', async () => {
+    await app.inject({
+      method: 'PATCH',
+      url: '/family/members/alex',
+      payload: { role: 'organizer' },
+    })
+    user = 'alex'
+    roles = ['viewer']
+    expect((await addVehicle()).statusCode).toBe(201)
+  })
+
+  it('neither the grant nor being made an organizer lets someone delete the household', async () => {
+    expect(await mayDeleteHousehold(db, T, 'sam', ['admin'])).toBe(true)
+    await grant('alex')
+    expect(await isHouseholdEditor(db, T, 'alex', ['viewer'])).toBe(true)
+    expect(await mayDeleteHousehold(db, T, 'alex', ['viewer'])).toBe(false)
+    await app.inject({
+      method: 'PATCH',
+      url: '/family/members/alex',
+      payload: { role: 'organizer' },
+    })
+    expect(await mayDeleteHousehold(db, T, 'alex', ['viewer'])).toBe(false)
   })
 
   it('only the organizer can change it', async () => {

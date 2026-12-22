@@ -249,7 +249,8 @@ vi.mock('../../db.js', async (importOriginal) => {
 })
 
 // Minimal AuthService stand-in — accept only needs `sign`.
-const fakeAuth = { sign: async (payload: { sub: string }) => `signed:${payload.sub}` }
+const sign = vi.fn(async (payload: { sub: string }, _ttl?: string) => `signed:${payload.sub}`)
+const fakeAuth = { sign }
 
 async function buildApp(callerId: string | null) {
   const app = Fastify()
@@ -627,6 +628,78 @@ describe('POST /family/access-requests/:id/approve', () => {
     })
   })
 
+  describe('matching the request to someone already on the list', () => {
+    const roster = () => state.familyGroups[0]!['members'] as Record<string, unknown>[]
+    const sam = () => roster().find((m) => m['id'] === PENDING_MEMBER_ID)!
+    const approve = async (request: { name: string; email: string }) => {
+      state.joinRequests.push({
+        id: 'req-match',
+        tenant_id: TENANT,
+        password_hash: 'h',
+        salt: 's',
+        status: 'pending',
+        requested_at: new Date(),
+        ...request,
+      })
+      const app = await buildApp(ORGANIZER_ID)
+      return app.inject({ method: 'POST', url: '/family/access-requests/req-match/approve' })
+    }
+
+    it('finds them whatever the case of the email on the list', async () => {
+      sam()['email'] = 'Sam@Example.com'
+      expect((await approve({ name: 'S', email: 'sam@example.com' })).statusCode).toBe(200)
+      expect(sam()['status']).toBe('active')
+      expect(roster()).toHaveLength(3)
+    })
+
+    it('refuses someone listed as under 18, and creates no account', async () => {
+      sam()['date_of_birth'] = '2015-01-01'
+      const res = await approve({ name: 'Sam Pending', email: 'sam@example.com' })
+      expect(res.statusCode).toBe(400)
+      expect(state.users).toHaveLength(0)
+      expect(sam()['status']).toBe('pending')
+    })
+
+    it.each([{ role: 'organizer' }, { role: 'child' }])(
+      'a matching name alone never claims an entry with $role',
+      async (entry) => {
+        Object.assign(sam(), entry, { email: '' })
+        expect((await approve({ name: 'Sam Pending', email: 'x@example.com' })).statusCode).toBe(
+          200,
+        )
+        expect(sam()['status']).toBe('pending')
+        expect(roster().at(-1)).toMatchObject({ email: 'x@example.com', role: 'adult' })
+      },
+    )
+  })
+
+  it('answers 400, not 500, to mistyped fields', async () => {
+    const app = await buildApp(null)
+    const good = {
+      invite_code: INVITE_CODE,
+      name: 'New Person',
+      email: 'new@example.com',
+      password: 'long-enough-password',
+    }
+    for (const bad of [
+      null,
+      { ...good, invite_code: 5 },
+      { ...good, name: { $ne: 1 } },
+      { ...good, email: ['x'] },
+      { ...good, password: 12345678 },
+      { ...good, name: 'Win at https://evil.example' },
+    ]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/family/join',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify(bad),
+      })
+      expect(res.statusCode, JSON.stringify(bad)).toBe(400)
+    }
+    expect(state.joinRequests).toHaveLength(0)
+  })
+
   it('404s for a request that does not exist or already resolved', async () => {
     const app = await buildApp(ORGANIZER_ID)
     const res = await app.inject({
@@ -957,6 +1030,53 @@ describe('GET /family/invite/:token and POST /family/invite/accept (PRD-123)', (
       (m) => m['id'] === PENDING_MEMBER_ID,
     )!
     expect(sam['user_id']).toBe('sam-user')
+  })
+
+  it('an account with an authenticator app is asked for its code, not signed in', async () => {
+    state.users.push({
+      id: 'sam-user',
+      email: 'sam@example.com',
+      tenant_id: TENANT,
+      password_hash: hashPassword('right-password', 's'),
+      salt: 's',
+      mfa_enabled: true,
+      roles: ['analyst'],
+    })
+    const app = await buildApp(ORGANIZER_ID)
+    const token = await inviteSam(app)
+    sign.mockClear()
+    const res = await app.inject({
+      method: 'POST',
+      url: '/family/invite/accept',
+      payload: { token, password: 'right-password' },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({ mfa_required: true, mfa_token: 'signed:sam-user' })
+    expect(res.json().token).toBeUndefined()
+    expect(res.headers['set-cookie']).toBeUndefined()
+    expect(sign.mock.calls).toEqual([
+      [expect.objectContaining({ mfa_pending: true, roles: ['analyst'] }), '5m'],
+    ])
+  })
+
+  it('a suspended account cannot come back in through an invite', async () => {
+    state.users.push({
+      id: 'sam-user',
+      email: 'sam@example.com',
+      tenant_id: TENANT,
+      password_hash: hashPassword('right-password', 's'),
+      salt: 's',
+      status: 'suspended',
+    })
+    const app = await buildApp(ORGANIZER_ID)
+    const token = await inviteSam(app)
+    const res = await app.inject({
+      method: 'POST',
+      url: '/family/invite/accept',
+      payload: { token, password: 'right-password' },
+    })
+    expect(res.statusCode).toBe(403)
+    expect(state.memberInvites).toHaveLength(1)
   })
 
   it('401s on a wrong password for an existing account without consuming the invite', async () => {
