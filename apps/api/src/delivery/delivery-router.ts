@@ -30,10 +30,12 @@ import { RealWebPushSender, type WebPushSubscription } from './web-push-sender.j
 import { CompositeMobilePushSender, FcmMobilePushSender } from './fcm-sender.js'
 import { recordDeliveryLatency } from '../routes/metrics.js'
 import { recordSpend, spendCost } from '../spend-ledger.js'
+import { formatMoney } from '@lifekeel/platform'
 import { activeEmailProvider } from '../email/transport.js'
 import { decideSend, maybeOfferDigestOnly, recordSent } from './notification-budget.js'
 import { resolveAlertEmail } from './alert-email.js'
 import { isKindMuted } from './notification-catalogue.js'
+import { isMemberPrivateInsight } from '../family/insight-visibility.js'
 
 type Db = { collection: (name: string) => any }
 
@@ -103,6 +105,8 @@ export function isInQuietHours(prefs: DeliveryPreferences, now: Date): boolean {
   return hour >= start && hour < end
 }
 
+const DIGEST_MAX_AGE_MS = 7 * 86_400_000
+
 export class DeliveryRouter {
   private readonly db: Db
   private readonly signingSecret: string
@@ -156,14 +160,26 @@ export class DeliveryRouter {
 
   // ─── Web push subscription management ──────────────────────────────────────
 
-  async savePushSubscription(tenantId: string, subscription: WebPushSubscription): Promise<void> {
-    await this.db
-      .collection('web_push_subscriptions')
-      .updateOne(
-        { tenant_id: tenantId, endpoint: subscription.endpoint },
-        { $set: { tenant_id: tenantId, ...subscription, subscribed_at: new Date() } },
-        { upsert: true },
-      )
+  /** The device belongs to whoever registered it last, in that household only. */
+  async savePushSubscription(
+    tenantId: string,
+    userId: string,
+    subscription: WebPushSubscription,
+  ): Promise<void> {
+    const col = this.db.collection('web_push_subscriptions')
+    await col.updateOne(
+      { tenant_id: tenantId, endpoint: subscription.endpoint },
+      {
+        $set: {
+          tenant_id: tenantId,
+          user_id: userId,
+          ...subscription,
+          subscribed_at: new Date(),
+        },
+      },
+      { upsert: true },
+    )
+    await col.deleteMany({ endpoint: subscription.endpoint, tenant_id: { $ne: tenantId } })
   }
 
   async removePushSubscription(tenantId: string, endpoint: string): Promise<void> {
@@ -182,14 +198,17 @@ export class DeliveryRouter {
 
   async saveMobilePushToken(
     tenantId: string,
+    userId: string,
     token: string,
     platform?: 'ios' | 'android',
   ): Promise<void> {
-    await this.db.collection('mobile_push_tokens').updateOne(
+    const col = this.db.collection('mobile_push_tokens')
+    await col.updateOne(
       { tenant_id: tenantId, token },
       {
         $set: {
           tenant_id: tenantId,
+          user_id: userId,
           token,
           ...(platform ? { platform } : {}),
           subscribed_at: new Date(),
@@ -197,6 +216,7 @@ export class DeliveryRouter {
       },
       { upsert: true },
     )
+    await col.deleteMany({ token, tenant_id: { $ne: tenantId } })
   }
 
   async removeMobilePushToken(tenantId: string, token: string): Promise<void> {
@@ -459,6 +479,11 @@ export class DeliveryRouter {
     tenantId: string,
     opts?: { skipJudge?: boolean },
   ): Promise<DeliveryResult | null> {
+    // Every channel and the digest go to household-wide addresses and devices,
+    // so an insight private to one adult is never delivered. That adult sees it
+    // in their own list.
+    if (isMemberPrivateInsight(insight)) return null
+
     const storedPrefs = await this.getPreferences(tenantId)
     // Nothing in signup/onboarding ever writes a delivery_preferences doc,
     // and email_to is only set when an organizer picked an address — so for
@@ -1147,11 +1172,23 @@ export class DeliveryRouter {
   /** Send a daily digest email of all queued insights for a tenant. */
   async sendDigest(tenantId: string): Promise<DeliveryResult | null> {
     const prefs = await this.getPreferences(tenantId)
-    if (!prefs || !prefs.enabled || !prefs.email_to) return null
+    if (prefs && !prefs.enabled) return null
+    // Same address the alerts use: almost no family has email_to set, and
+    // requiring it left every queued alert unsent.
+    const emailTo =
+      prefs?.email_to ??
+      (await resolveAlertEmail(this.db as unknown as import('mongodb').Db, tenantId))
+    if (!emailTo) return null
 
     const queued = (await this.db
       .collection('digest_queue')
-      .find({ tenant_id: tenantId, sent: false })
+      // Anything older is no longer news. Digests went unsent for a long time,
+      // and that backlog must not arrive as one email of "new" insights.
+      .find({
+        tenant_id: tenantId,
+        sent: false,
+        queued_at: { $gte: new Date(Date.now() - DIGEST_MAX_AGE_MS) },
+      })
       .toArray()) as Array<{ insight: Record<string, unknown>; _id: unknown }>
 
     if (queued.length === 0) return null
@@ -1170,15 +1207,15 @@ export class DeliveryRouter {
       or_score: 1,
       estimated_impact_high: totalImpact,
       currency: 'GBP',
-      reasoning: `You have ${queued.length} insights worth up to ${(totalImpact / 100).toFixed(0)} in total. Open LifeKeel to review them all.`,
+      reasoning: `You have ${queued.length} insights worth up to ${formatMoney(Math.round(totalImpact))} in total. Open LifeKeel to review them all.`,
       action_url: `${this.webBaseUrl}/`,
       approve_url: `${this.webBaseUrl}/`,
       dismiss_url: `${this.webBaseUrl}/`,
     }
 
     const result = await this.email.send(
-      prefs.email_to,
-      prefs.business_name ?? 'LifeKeel',
+      emailTo,
+      prefs?.business_name ?? 'LifeKeel',
       digestNotification,
     )
     this.recordChannelSpend(result, tenantId, 'sendgrid', 'email', 'email')

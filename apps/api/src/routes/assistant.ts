@@ -37,6 +37,7 @@ import {
 import { projectScenario } from '../scenarios/project.js'
 import { ScenarioStepSchema } from './family-scenarios.js'
 import { isUnsetTarget } from './family-financial-profile.js'
+import { insightVisibilityFor } from '../family/insight-visibility.js'
 import { getMemberTwin, type MemberTwinResult } from './member-twin.js'
 import { loadEstateReadinessInputs } from './family-readiness.js'
 import {
@@ -450,6 +451,7 @@ function buildMemberContext(twin: MemberTwinResult, profile: FinancialProfileDoc
 // life events the family described in their own words).
 async function loadAssistantData(db: Db, tenant_id: string, user_id: string) {
   const lifeEventCutoff = new Date(Date.now() - 90 * 86_400_000)
+  const visible = await insightVisibilityFor(db, tenant_id, user_id)
   const [profileDoc, familyDoc, insightDocs, unreviewedDocs, lifeEventContexts] = await Promise.all(
     [
       getTenantCollection<FinancialProfileDoc>(db, 'family_financial_profile', tenant_id).findOne(
@@ -458,7 +460,7 @@ async function loadAssistantData(db: Db, tenant_id: string, user_id: string) {
       getTenantCollection<FamilyGroupDoc>(db, 'family_groups', tenant_id).findOne({}),
       getInsightsCollection().then((col) =>
         col
-          .find({ tenant_id, state: { $in: ['identified', 'sent'] } })
+          .find({ tenant_id, state: { $in: ['identified', 'sent'] }, ...visible })
           .sort({ created_at: -1 })
           .limit(10)
           .toArray(),

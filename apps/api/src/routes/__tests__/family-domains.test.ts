@@ -365,7 +365,10 @@ describe('car and transport: a second domain added as data only', () => {
     expect(v.pack.external).toBeUndefined()
     expect(v.roster.map((r: { id: string }) => r.id)).toContain('sam')
     expect(v.can_edit).toBe(true)
+    // A session without an editor role: the roster decides.
     currentRoles = ['viewer']
+    expect((await car()).can_edit).toBe(true) // the organizer
+    currentUser = ALEX
     expect((await car()).can_edit).toBe(false)
   })
 
@@ -458,6 +461,7 @@ describe('store-backed records (extension proof: a pack added as data)', () => {
         })
       ).statusCode,
     ).toBe(400)
+    currentUser = ALEX
     currentRoles = ['viewer']
     expect((await add({ reg: 'AB12 CDE' })).statusCode).toBe(403)
   })

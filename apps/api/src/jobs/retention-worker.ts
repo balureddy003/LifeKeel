@@ -1,5 +1,6 @@
 import type { Db } from 'mongodb'
 import { recordJobRun } from './job-runs.js'
+import { JOIN_REQUEST_TTL_DAYS } from '../routes/family-join.js'
 import { sweepPendingRegistrations } from './pending-registrations.js'
 import { rollupEngineMetricEvents } from '../resilience/engine-metrics.js'
 
@@ -115,6 +116,11 @@ export class RetentionWorker {
     await sweep('family_invite_sends', {
       created_at: { $lt: ago(PLATFORM_RETENTION_DAYS.family_invite_sends) },
     })
+    // Join requests hold a name, an email and a password hash. They were only
+    // cleared when an organizer opened the list.
+    await sweep('family_join_requests', { requested_at: { $lt: ago(JOIN_REQUEST_TTL_DAYS) } })
+    await sweep('family_join_blocks', { until: { $lt: new Date() } })
+    await sweep('family_member_invites', { expires_at: { $lt: new Date() } })
 
     // Billing evidence of a deleted household is kept for the tax period,
     // then the ledger and the payment-provider identifiers go too.

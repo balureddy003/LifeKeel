@@ -13,15 +13,22 @@
  * tested against the same contract MongoDB provides, not a stub of it.
  */
 
-import { describe, expect, it, vi, afterEach } from 'vitest'
+import { describe, expect, it, vi, afterEach, beforeEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import type { Insight } from '@lifekeel/engine'
-import { ActionExecutor } from '../action-executor.js'
+import { ActionExecutor, previewActions } from '../action-executor.js'
+
+const sendMail = vi.hoisted(() => vi.fn(async (_msg: Record<string, unknown>) => [{}, {}]))
+vi.mock('@sendgrid/mail', () => ({ default: { send: sendMail, setApiKey: vi.fn() } }))
 
 function makeInsight(
   actions: string[],
-  action_intents?: { type: 'send_email' | 'send_whatsapp' | 'crm_tag' | 'log_only'; label: string; params?: Record<string, unknown> }[],
+  action_intents?: {
+    type: 'send_email' | 'send_whatsapp' | 'crm_tag' | 'log_only'
+    label: string
+    params?: Record<string, unknown>
+  }[],
 ): Insight {
   return {
     id: 'insight-1',
@@ -95,37 +102,64 @@ function makeReceiptsCollection(seed: ReceiptDoc[] = []) {
       const found = docs.find((d) => matches(d, filter))
       return found ? structuredClone(found) : null
     }),
-    findOneAndUpdate: vi.fn(async (filter: Record<string, unknown>, update: Record<string, Record<string, unknown>>) => {
-      const d = docs.find((doc) => matches(doc, filter))
-      if (!d) return null
-      for (const [k, v] of Object.entries(update['$set'] ?? {})) d[k] = v
-      for (const [k, v] of Object.entries(update['$inc'] ?? {})) d[k] = (Number(d[k]) || 0) + Number(v)
-      for (const k of Object.keys(update['$unset'] ?? {})) delete d[k]
-      return structuredClone(d)
-    }),
+    findOneAndUpdate: vi.fn(
+      async (filter: Record<string, unknown>, update: Record<string, Record<string, unknown>>) => {
+        const d = docs.find((doc) => matches(doc, filter))
+        if (!d) return null
+        for (const [k, v] of Object.entries(update['$set'] ?? {})) d[k] = v
+        for (const [k, v] of Object.entries(update['$inc'] ?? {}))
+          d[k] = (Number(d[k]) || 0) + Number(v)
+        for (const k of Object.keys(update['$unset'] ?? {})) delete d[k]
+        return structuredClone(d)
+      },
+    ),
     deleteOne: vi.fn(async (filter: Record<string, unknown>) => {
       const idx = docs.findIndex((d) => matches(d, filter))
       if (idx >= 0) docs.splice(idx, 1)
       return { deletedCount: idx >= 0 ? 1 : 0 }
     }),
-    find: vi.fn(() => ({ sort: () => ({ toArray: async () => docs.map((d) => structuredClone(d)) }) })),
+    find: vi.fn(() => ({
+      sort: () => ({ toArray: async () => docs.map((d) => structuredClone(d)) }),
+    })),
   }
 }
 
-function makeDb(seed: ReceiptDoc[] = [], creds: Record<string, unknown> | null = null) {
+const APPROVER_EMAIL = 'approver@example.com'
+
+function makeDb(
+  seed: ReceiptDoc[] = [],
+  people: { users?: Record<string, unknown>[]; members?: Record<string, unknown>[] } = {},
+) {
+  const users = people.users ?? [{ id: 'user-1', email: APPROVER_EMAIL }]
   const receipts = makeReceiptsCollection(seed)
   const db = {
     collection: (name: string) => {
       if (name === 'action_receipts') return receipts
-      if (name === 'connector_credentials') return { findOne: vi.fn(async () => creds) }
-      if (name === 'tenant_settings') return { findOne: vi.fn(async () => null) }
+      if (name === 'users')
+        return {
+          findOne: vi.fn(async (f: Record<string, unknown>) =>
+            f['id'] === undefined
+              ? (users[0] ?? null)
+              : (users.find((u) => u['id'] === f['id']) ?? null),
+          ),
+        }
+      if (name === 'family_groups' && people.members)
+        return { findOne: vi.fn(async () => ({ members: people.members })) }
       return { findOne: vi.fn(async () => null), createIndex: vi.fn(async () => ({})) }
     },
   }
   return { db: db as never, receipts }
 }
 
-const SENDGRID = { api_key: 'sg-key' }
+beforeEach(() => {
+  sendMail.mockReset()
+  sendMail.mockResolvedValue([{}, {}])
+  vi.stubEnv('SENDGRID_API_KEY', 'platform-key')
+  vi.stubEnv('RESEND_API_KEY', '')
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
 
 function seedReceipt(overrides: Partial<ReceiptDoc>): ReceiptDoc {
   return {
@@ -163,10 +197,19 @@ describe('KEEL-002: dangerous action types deleted', () => {
     })
 
     it('a refund-worded action classifies as log_only (skipped) and never calls fetch', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('fetch should never be called for a deleted action type') }))
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          throw new Error('fetch should never be called for a deleted action type')
+        }),
+      )
       const { db } = makeDb()
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Refund the customer immediately']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Refund the customer immediately']),
+        'tenant-1',
+        {},
+      )
 
       expect(summary.receipts).toHaveLength(1)
       expect(summary.receipts[0]!.outcome).toBe('execution_skipped')
@@ -175,7 +218,12 @@ describe('KEEL-002: dangerous action types deleted', () => {
     })
 
     it('a LinkedIn/Twitter-worded action also classifies as log_only and never calls fetch', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('fetch should never be called for a deleted action type') }))
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          throw new Error('fetch should never be called for a deleted action type')
+        }),
+      )
       const { db } = makeDb()
       const executor = new ActionExecutor(db)
       const summary = await executor.execute(
@@ -184,15 +232,28 @@ describe('KEEL-002: dangerous action types deleted', () => {
         {},
       )
 
-      expect(summary.receipts.every((r) => r.action_type === 'log_only' && r.outcome === 'execution_skipped')).toBe(true)
+      expect(
+        summary.receipts.every(
+          (r) => r.action_type === 'log_only' && r.outcome === 'execution_skipped',
+        ),
+      ).toBe(true)
       expect(fetch).not.toHaveBeenCalled()
     })
 
     it('a subscription-pause-worded action also classifies as log_only', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('fetch should never be called') }))
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          throw new Error('fetch should never be called')
+        }),
+      )
       const { db } = makeDb()
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Pause the subscription']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Pause the subscription']),
+        'tenant-1',
+        {},
+      )
 
       expect(summary.receipts[0]!.action_type).toBe('log_only')
       expect(fetch).not.toHaveBeenCalled()
@@ -200,56 +261,60 @@ describe('KEEL-002: dangerous action types deleted', () => {
   })
 
   describe('kept action types still dispatch (regression guard)', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals()
-    })
-
     it('send_email still classifies and dispatches (not deleted)', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const { db } = makeDb([], SENDGRID)
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
       expect(summary.receipts[0]!.action_type).toBe('send_email')
       expect(summary.receipts[0]!.outcome).toBe('executed')
-      expect(fetch).toHaveBeenCalledWith('https://api.sendgrid.com/v3/mail/send', expect.anything())
+      expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: APPROVER_EMAIL }))
     })
   })
 
   describe('claim-before-dispatch idempotency', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals()
-    })
-
     it('skips re-dispatch when a receipt for the same insight+action already succeeded', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('should not be called — already executed') }))
       const existing = seedReceipt({ outcome: 'executed' })
-      const { db } = makeDb([existing], SENDGRID)
+      const { db } = makeDb([existing])
 
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
       expect(summary.receipts[0]).toEqual(existing)
-      expect(fetch).not.toHaveBeenCalled()
+      expect(sendMail).not.toHaveBeenCalled()
     })
 
     it('re-dispatches via claim transition when the prior receipt failed', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const failed = seedReceipt({ outcome: 'execution_failed', outcome_reason: 'SendGrid 422', attempts: 1 })
-      const { db, receipts } = makeDb([failed], SENDGRID)
+      const failed = seedReceipt({
+        outcome: 'execution_failed',
+        outcome_reason: 'SendGrid 422',
+        attempts: 1,
+      })
+      const { db, receipts } = makeDb([failed])
 
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
-      expect(fetch).toHaveBeenCalled()
+      expect(sendMail).toHaveBeenCalled()
       expect(summary.receipts[0]!.outcome).toBe('executed')
       expect(summary.receipts[0]!.attempts).toBe(2)
       expect(receipts.docs).toHaveLength(1) // same receipt, transitioned — not a new row
     })
 
     it('concurrent execute() calls cannot double-dispatch the same action', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const { db } = makeDb([], SENDGRID)
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
       const insight = makeInsight(['Send an email reminder'])
 
@@ -258,7 +323,7 @@ describe('KEEL-002: dangerous action types deleted', () => {
         executor.execute(insight, 'tenant-1', {}),
       ])
 
-      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(sendMail).toHaveBeenCalledTimes(1)
       // The loser of the claim sees either the still-pending claim or the
       // already-finalized executed receipt — never a second dispatch.
       for (const outcome of [a.receipts[0]!.outcome, b.receipts[0]!.outcome]) {
@@ -267,65 +332,128 @@ describe('KEEL-002: dangerous action types deleted', () => {
     })
 
     it('a stale pending claim is marked execution_ambiguous — never blindly re-dispatched', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('must not re-dispatch an unknown outcome') }))
       const stalePending = seedReceipt({
         outcome: 'pending',
         claimed_at: new Date(Date.now() - 10 * 60 * 1000),
         executed_at: new Date(Date.now() - 10 * 60 * 1000),
       })
-      const { db, receipts } = makeDb([stalePending], SENDGRID)
+      const { db, receipts } = makeDb([stalePending])
 
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
-      expect(fetch).not.toHaveBeenCalled()
+      expect(sendMail).not.toHaveBeenCalled()
       expect(summary.receipts[0]!.outcome).toBe('execution_ambiguous')
       expect(receipts.docs[0]!.outcome).toBe('execution_ambiguous')
     })
 
     it('a fresh pending claim is deferred to, not re-dispatched', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('another dispatcher owns this claim') }))
       const freshPending = seedReceipt({ outcome: 'pending', claimed_at: new Date() })
-      const { db } = makeDb([freshPending], SENDGRID)
+      const { db } = makeDb([freshPending])
 
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
-      expect(fetch).not.toHaveBeenCalled()
+      expect(sendMail).not.toHaveBeenCalled()
       expect(summary.receipts[0]!.outcome).toBe('pending')
     })
 
     it('a dry-run skip does not suppress a later live execution of the same action', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const dryRunSkip = seedReceipt({ outcome: 'execution_skipped', outcome_reason: 'dry_run', dry_run: true })
-      const { db } = makeDb([dryRunSkip], SENDGRID)
+      const dryRunSkip = seedReceipt({
+        outcome: 'execution_skipped',
+        outcome_reason: 'dry_run',
+        dry_run: true,
+      })
+      const { db } = makeDb([dryRunSkip])
 
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
 
-      expect(fetch).toHaveBeenCalled()
+      expect(sendMail).toHaveBeenCalled()
       expect(summary.receipts[0]!.outcome).toBe('executed')
     })
   })
 
-  describe('failure classification', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals()
+  describe('who an approved email goes to', () => {
+    const run = (
+      people: Parameters<typeof makeDb>[1],
+      approvedBy: string,
+      insight = makeInsight(['Send an email reminder']),
+    ) => new ActionExecutor(makeDb([], people).db).execute(insight, 'tenant-1', { approvedBy })
+
+    it('the person who approved it, at their own account address', async () => {
+      await run(
+        {
+          users: [
+            { id: 'other', email: 'other@example.com' },
+            { id: 'user-2', email: 'second@example.com' },
+          ],
+        },
+        'user-2',
+      )
+      expect(sendMail).toHaveBeenCalledTimes(1)
+      expect(sendMail.mock.calls[0]![0]).toMatchObject({ to: 'second@example.com' })
     })
 
-    it('a 4xx SendGrid response classifies as execution_failed (definite, not worth blind retry)', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 422, text: async () => 'bad request' })))
-      const { db } = makeDb([], SENDGRID)
+    it('the household alert address when the approver has none on file', async () => {
+      await run(
+        {
+          users: [],
+          members: [{ role: 'organizer', status: 'active', email: 'organizer@example.com' }],
+        },
+        'user-9',
+      )
+      expect(sendMail.mock.calls[0]![0]).toMatchObject({ to: 'organizer@example.com' })
+    })
+
+    it('nobody, and the receipt says so, when the household has no address', async () => {
+      const summary = await run({ users: [] }, 'user-9')
+      expect(sendMail).not.toHaveBeenCalled()
+      expect(summary.receipts[0]).toMatchObject({ outcome: 'execution_failed' })
+      expect(summary.receipts[0]!.outcome_reason).toContain('No email address on file')
+    })
+
+    it('writes amounts in the insight currency', async () => {
+      const insight = { ...makeInsight(['Send an email reminder']), currency: 'EUR' } as Insight
+      await run({}, 'user-1', insight)
+      expect(String(sendMail.mock.calls[0]![0]!['text'])).toContain('€1 to €2')
+    })
+  })
+
+  describe('failure classification', () => {
+    it('a 4xx mail provider response classifies as execution_failed (definite, not worth blind retry)', async () => {
+      sendMail.mockRejectedValueOnce(Object.assign(new Error('rejected'), { code: 422 }))
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
       expect(summary.receipts[0]!.outcome).toBe('execution_failed')
     })
 
-    it('a 5xx SendGrid response classifies as execution_ambiguous (may be worth retrying)', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, text: async () => 'unavailable' })))
-      const { db } = makeDb([], SENDGRID)
+    it('a 5xx mail provider response classifies as execution_ambiguous (may be worth retrying)', async () => {
+      sendMail.mockRejectedValueOnce(Object.assign(new Error('rejected'), { code: 503 }))
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
-      const summary = await executor.execute(makeInsight(['Send an email reminder']), 'tenant-1', {})
+      const summary = await executor.execute(
+        makeInsight(['Send an email reminder']),
+        'tenant-1',
+        {},
+      )
       expect(summary.receipts[0]!.outcome).toBe('execution_ambiguous')
     })
   })
@@ -333,13 +461,8 @@ describe('KEEL-002: dangerous action types deleted', () => {
   // PRD-116: detector-declared action_intents are authoritative over
   // keyword classification — in both directions.
   describe('PRD-116: declared action_intents', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals()
-    })
-
     it('a declared send_email intent dispatches even when its label would keyword-classify as log_only', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const { db } = makeDb([], SENDGRID)
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
       // "Email me a reminder before this policy renews" doesn't match
       // /send.*email|email.*remind/ — the declaration is what makes it send.
@@ -353,15 +476,14 @@ describe('KEEL-002: dangerous action types deleted', () => {
       )
       expect(summary.receipts[0]!.action_type).toBe('send_email')
       expect(summary.receipts[0]!.outcome).toBe('executed')
-      expect(fetch).toHaveBeenCalledWith('https://api.sendgrid.com/v3/mail/send', expect.anything())
+      expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: APPROVER_EMAIL }))
     })
 
     it('a declared log_only intent suppresses a label that would keyword-classify as external', async () => {
       // The safer direction matters more: a detector that explicitly
       // declares log_only must never dispatch, whatever the regex thinks
       // the label sounds like.
-      vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('fetch must not run for a declared log_only') }))
-      const { db } = makeDb([], SENDGRID)
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
       const summary = await executor.execute(
         makeInsight(
@@ -373,11 +495,10 @@ describe('KEEL-002: dangerous action types deleted', () => {
       )
       expect(summary.receipts[0]!.action_type).toBe('log_only')
       expect(summary.receipts[0]!.outcome).toBe('execution_skipped')
-      expect(fetch).not.toHaveBeenCalled()
+      expect(sendMail).not.toHaveBeenCalled()
     })
 
     it('previewActions reflects the declared intent — the approval gate names the same action the executor runs', async () => {
-      const { previewActions } = await import('../action-executor.js')
       const previews = previewActions(
         ['Email me a reminder before this policy renews', 'Review the renewal terms'],
         [{ type: 'send_email', label: 'Email me a reminder before this policy renews' }],
@@ -387,8 +508,7 @@ describe('KEEL-002: dangerous action types deleted', () => {
     })
 
     it('a declared intent whose label is not in actions still executes — declared intents are the actionable set', async () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) })))
-      const { db } = makeDb([], SENDGRID)
+      const { db } = makeDb()
       const executor = new ActionExecutor(db)
       const summary = await executor.execute(
         makeInsight(
@@ -399,7 +519,7 @@ describe('KEEL-002: dangerous action types deleted', () => {
         {},
       )
       expect(summary.receipts.map((r) => r.action_type).sort()).toEqual(['log_only', 'send_email'])
-      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(sendMail).toHaveBeenCalledTimes(1)
     })
   })
 })

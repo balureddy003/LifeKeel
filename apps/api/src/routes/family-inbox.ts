@@ -22,9 +22,15 @@ import {
   FinancialProfileSchema,
 } from './family-financial-profile.js'
 import { listInsightAttributions, recordInsightAction } from '../insights/insight-attribution.js'
-import type { PolicyType } from '../ocr/profile-mapping.js'
+import {
+  addReviewedPolicy,
+  policyMemberError,
+  readReviewedPolicy,
+  type ReviewedPolicyBody,
+} from '../family/reviewed-policy.js'
 import { confirmedFields, loadCandidates } from '../extraction/pipeline.js'
 import { isHouseholdEditor } from '../family/family-permissions.js'
+import { insightVisibilityFor } from '../family/insight-visibility.js'
 import { boundedQueryInt } from '../lib/query-int.js'
 
 const log = createLogger({ service: 'family-inbox', version: '0.0.0' })
@@ -269,19 +275,10 @@ export function registerFamilyInboxRoutes(
       onInsightsGenerated,
     )
   }
-  const POLICY_TYPES = new Set<PolicyType>([
-    'life',
-    'income_protection',
-    'health',
-    'critical_illness',
-    'car',
-    'home',
-    'travel',
-  ])
 
   // ── GET /inbox ──────────────────────────────────────────────────────────
   fastify.get<{ Querystring: { limit?: string; unread_only?: string } }>('/inbox', async (req) => {
-    const { tenant_id } = req.authContext
+    const { tenant_id, user_id } = req.authContext
     const limit = boundedQueryInt(req.query.limit, { fallback: 50, min: 1, max: 100 })
     const unreadOnly = req.query.unread_only === 'true'
 
@@ -301,7 +298,11 @@ export function registerFamilyInboxRoutes(
     const insightDocs = unreadOnly
       ? []
       : await getTenantCollection<Record<string, unknown>>(db, 'insights', tenant_id)
-          .find({ detector_id: { $regex: '^family_' }, state: { $in: ['identified', 'sent'] } })
+          .find({
+            detector_id: { $regex: '^family_' },
+            state: { $in: ['identified', 'sent'] },
+            ...(await insightVisibilityFor(db, tenant_id, user_id)),
+          })
           .sort({ created_at: -1 })
           .limit(limit)
           .toArray()
@@ -367,18 +368,7 @@ export function registerFamilyInboxRoutes(
   // confirm shape documents.ts's identically-named endpoint already uses
   // for OCR'd documents. The email item's own extracted facts only ever
   // pre-fill the client's form; nothing here trusts them unconfirmed.
-  interface ApplyPolicyBody {
-    type?: string
-    provider?: string
-    coverageAmountMinor?: number
-    monthlyPremiumMinor?: number
-    renewalDate?: string
-    policyNumber?: string
-    contactPhone?: string
-    contactEmail?: string
-    memberId?: string
-  }
-  fastify.post<{ Params: { id: string }; Body: ApplyPolicyBody }>(
+  fastify.post<{ Params: { id: string }; Body: ReviewedPolicyBody }>(
     '/inbox/:id/apply-policy',
     async (req, reply) => {
       if (
@@ -396,52 +386,12 @@ export function registerFamilyInboxRoutes(
         return reply.status(404).send({ error: 'Inbox item not found' })
       }
 
-      const {
-        type,
-        provider,
-        coverageAmountMinor,
-        monthlyPremiumMinor,
-        renewalDate,
-        policyNumber,
-        memberId,
-        contactPhone,
-        contactEmail,
-      } = req.body
-      if (!type || !POLICY_TYPES.has(type as PolicyType)) {
-        return reply.status(400).send({ error: 'A valid policy type is required' })
-      }
-      if (!provider || !provider.trim()) {
-        return reply.status(400).send({ error: 'A provider name is required' })
-      }
-
-      const policy: Record<string, unknown> = {
-        type,
-        provider: provider.trim(),
-        coverage_amount_minor:
-          Number.isFinite(coverageAmountMinor) && (coverageAmountMinor as number) >= 0
-            ? coverageAmountMinor
-            : 0,
-        monthly_premium_minor:
-          Number.isFinite(monthlyPremiumMinor) && (monthlyPremiumMinor as number) >= 0
-            ? monthlyPremiumMinor
-            : 0,
-      }
-      if (renewalDate) policy['renewal_date'] = renewalDate
-      if (policyNumber) policy['policy_number'] = policyNumber
-      if (contactPhone?.trim()) policy['contact_phone'] = contactPhone.trim()
-      if (contactEmail?.trim()) policy['contact_email'] = contactEmail.trim()
-      if (typeof memberId === 'string' && memberId.trim()) policy['member_id'] = memberId.trim()
-
-      const profiles = getTenantCollection<Record<string, unknown>>(
-        db,
-        'family_financial_profile',
-        tenant_id,
-      )
-      await profiles.updateOne(
-        {},
-        { $push: { policies: policy }, $set: { updated_at: new Date() } },
-        { upsert: true },
-      )
+      const draft = readReviewedPolicy(req.body)
+      if ('error' in draft) return reply.status(400).send({ error: draft.error })
+      const memberError = await policyMemberError(db, tenant_id, draft.policy)
+      if (memberError) return reply.status(400).send({ error: memberError })
+      const { type, provider } = draft.policy
+      const { policy } = await addReviewedPolicy(db, tenant_id, draft.policy)
 
       // Acted on — the same "stop nudging about it" treatment applying a
       // document's suggestion gets (documents.ts sets feed_dismissed;
@@ -497,7 +447,10 @@ export function registerFamilyInboxRoutes(
         'insights',
         tenant_id,
       ).updateOne(
-        { id: req.params.id.slice(INSIGHT_PREFIX.length) },
+        {
+          id: req.params.id.slice(INSIGHT_PREFIX.length),
+          ...(await insightVisibilityFor(db, tenant_id, req.authContext.user_id)),
+        },
         { $set: { state: 'dismissed', dismissed_at: new Date() } },
       )
       if (!(res as { matchedCount?: number }).matchedCount)

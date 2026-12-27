@@ -1,459 +1,276 @@
 /**
- * KEEL-001: OAuth (Google/GitHub) signup must reject a tenant_id collision
- * exactly like password signup already does (auth-users.ts:124-127) — the
- * OAuth path derives the same tenant_id from the email local-part but,
- * before this fix, silently admitted a brand-new admin user into whatever
- * tenant already existed there. No test existed for this route at all
- * before this file.
+ * Google and GitHub sign-in, over a real in-memory MongoDB so the unique
+ * indexes that decide races are the real ones.
  *
- * KEEL-005: a login that matches an EXISTING user by email alone (not by an
- * already-linked external_id+provider) must not be silently merged into
- * that account unless the provider attests the email as verified —
- * otherwise anyone who signs up with an unverified copy of someone else's
- * email address could get linked into that person's account.
+ * KEEL-001: a new social account must never be admitted to a household that
+ * already holds the id its email suggests.
+ * KEEL-005: joining an existing account by email alone needs the provider to
+ * say the address is verified.
  */
-
-import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import Fastify from 'fastify'
+import cookie from '@fastify/cookie'
+import Fastify, { type FastifyInstance } from 'fastify'
+import { MongoClient, type Db } from 'mongodb'
+import { MongoMemoryServer } from 'mongodb-memory-server'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthService } from '@lifekeel/platform'
 import { registerSocialAuthRoutes } from '../auth-social.js'
-import { signState as signPurposeState } from '../../auth/signing-key.js'
 import { invalidatePlatformConfigCache } from '../../operator/platform-config.js'
 
-const JWT_SECRET = 'test-secret'
+const auth = new AuthService('test-secret')
+type Provider = 'google' | 'github'
 
-function signState(payload: Record<string, unknown>): string {
-  return signPurposeState('social-oauth-state', { exp: Date.now() + 60_000, ...payload })
+let mongod: MongoMemoryServer
+let client: MongoClient
+let db: Db
+let app: FastifyInstance
+let verified: boolean
+let email: string
+
+const IDENTITY = { google: 'google-1', github: '99' } as const
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status })
 }
 
-function matchesClause(doc: Record<string, unknown>, clause: Record<string, unknown>): boolean {
-  return Object.entries(clause).every(([k, v]) => doc[k] === v)
-}
+beforeAll(async () => {
+  mongod = await MongoMemoryServer.create()
+  client = new MongoClient(mongod.getUri())
+  await client.connect()
+  db = client.db('auth-social')
+})
+afterAll(async () => {
+  await client.close()
+  await mongod.stop()
+})
 
-function makeDb(
-  existingTenantIds: string[] = [],
-  existingUsers: Record<string, unknown>[] = [],
-  platformConfig: Record<string, unknown> | null = null,
-) {
-  const users: Record<string, unknown>[] = existingUsers.map((u) => ({ _id: u['id'], ...u }))
-  const tenants: Record<string, unknown>[] = existingTenantIds.map((tenant_id) => ({ tenant_id }))
-  const platformConfigCol = { findOne: vi.fn(async () => platformConfig) }
-
-  const usersCol = {
-    findOne: vi.fn(
-      async (filter: { $or?: Record<string, unknown>[] }) =>
-        users.find((u) => (filter.$or ?? []).some((clause) => matchesClause(u, clause))) ?? null,
-    ),
-    insertOne: vi.fn(async (doc: Record<string, unknown>) => {
-      users.push(doc)
-      return { insertedId: 'stub' }
-    }),
-    // Mutates the stored doc — KEEL-005's merge tests assert the persisted
-    // email_verified/external_id after a merge, not just insert counts.
-    updateOne: vi.fn(
-      async (filter: { _id: unknown }, update: { $set: Record<string, unknown> }) => {
-        const doc = users.find((u) => u['_id'] === filter._id)
-        if (doc) Object.assign(doc, update.$set)
-        return { acknowledged: true }
-      },
-    ),
-  }
-  const tenantsCol = {
-    findOne: vi.fn(
-      async (filter: { tenant_id: string }) =>
-        tenants.find((t) => t['tenant_id'] === filter.tenant_id) ?? null,
-    ),
-    insertOne: vi.fn(async (doc: Record<string, unknown>) => {
-      tenants.push(doc)
-      return { insertedId: 'stub' }
-    }),
-  }
-
-  const db = {
-    collection: (name: string) => {
-      if (name === 'users') return usersCol
-      if (name === 'tenants') return tenantsCol
-      if (name === 'platform_config') return platformConfigCol
-      throw new Error(`unexpected collection: ${name}`)
-    },
-  }
-  return { db: db as any, users, tenants }
-}
-
-function jsonResponse(body: unknown, ok = true, status = 200) {
-  return { ok, status, json: async () => body, text: async () => JSON.stringify(body) } as Response
-}
-
-async function buildApp(
-  existingTenantIds: string[] = [],
-  existingUsers: Record<string, unknown>[] = [],
-  platformConfig: Record<string, unknown> | null = null,
-) {
-  process.env['JWT_SECRET'] = JWT_SECRET
-  process.env['GOOGLE_CLIENT_ID'] = 'g-client'
-  process.env['GOOGLE_CLIENT_SECRET'] = 'g-secret'
-  process.env['GITHUB_CLIENT_ID'] = 'gh-client'
-  process.env['GITHUB_CLIENT_SECRET'] = 'gh-secret'
-
-  const app = Fastify()
-  const auth = new AuthService(JWT_SECRET)
-  const { db, users, tenants } = makeDb(existingTenantIds, existingUsers, platformConfig)
-  await registerSocialAuthRoutes(app, auth, db)
-  return { app, users, tenants }
-}
-
-// Module-level so per-test overrides (googleVerifiedEmail/githubEmailVerified)
-// can vary the mocked userinfo/emails responses without redefining the whole stub.
-let googleVerifiedEmail = true
-let githubEmailVerified = true
-
-function stubFetch() {
+beforeEach(async () => {
+  vi.stubEnv('JWT_SECRET', 'test-secret')
+  vi.stubEnv('GOOGLE_CLIENT_ID', 'g-client')
+  vi.stubEnv('GOOGLE_CLIENT_SECRET', 'g-secret')
+  vi.stubEnv('GITHUB_CLIENT_ID', 'gh-client')
+  vi.stubEnv('GITHUB_CLIENT_SECRET', 'gh-secret')
+  vi.stubEnv('API_BASE_URL', 'http://localhost:3001')
+  verified = true
+  email = 'sarah@example.com'
+  await db.dropDatabase()
+  await db.collection('tenants').createIndex({ tenant_id: 1 }, { unique: true })
+  await db.collection('users').createIndex({ email: 1 }, { unique: true })
+  invalidatePlatformConfigCache()
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
-      if (url === 'https://oauth2.googleapis.com/token')
-        return jsonResponse({ access_token: 'g-tok' })
-      if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') {
-        return jsonResponse({
-          id: 'google-1',
-          email: 'sarah@gmail.com',
-          name: 'Sarah',
-          verified_email: googleVerifiedEmail,
-        })
-      }
-      if (url === 'https://github.com/login/oauth/access_token')
-        return jsonResponse({ access_token: 'gh-tok' })
-      if (url === 'https://api.github.com/user') {
-        return jsonResponse({ id: 99, email: 'sarah@users.example', login: 'sarah', name: 'Sarah' })
-      }
-      if (url === 'https://api.github.com/user/emails') {
-        return jsonResponse([
-          { email: 'sarah@users.example', primary: true, verified: githubEmailVerified },
-        ])
-      }
+      if (url.endsWith('/token') || url.endsWith('/access_token'))
+        return json({ access_token: 't' })
+      if (url.includes('googleapis.com'))
+        return json({ id: IDENTITY.google, email, name: 'Sarah', verified_email: verified })
+      if (url.endsWith('/user/emails')) return json([{ email, primary: true, verified }])
+      if (url.endsWith('/user')) return json({ id: 99, email, login: 'sarah', name: 'Sarah' })
       throw new Error(`unexpected fetch: ${url}`)
     }),
   )
+  app = Fastify()
+  await app.register(cookie)
+  await registerSocialAuthRoutes(app, auth, db)
+})
+afterEach(async () => {
+  await app.close()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+})
+
+/** The first leg: returns the state the provider would echo and the browser's cookie. */
+async function start(provider: Provider) {
+  const res = await app.inject({
+    method: 'GET',
+    url: `/auth/${provider}/login?app_host=app.lifekeel.si`,
+    headers: { host: 'localhost:3001' },
+  })
+  expect(res.statusCode).toBe(302)
+  const state = new URL(res.headers.location as string).searchParams.get('state')!
+  const nonce = res.cookies.find((c) => c.name === 'lifekeel_oauth_nonce')!
+  return { state, nonce }
 }
 
-describe('KEEL-001: OAuth signup rejects a colliding tenant_id', () => {
-  beforeEach(() => {
-    googleVerifiedEmail = true
-    githubEmailVerified = true
-    stubFetch()
+async function signIn(provider: Provider = 'google') {
+  const { state, nonce } = await start(provider)
+  const res = await app.inject({
+    method: 'GET',
+    url: `/auth/${provider}/callback?code=c&state=${encodeURIComponent(state)}`,
+    cookies: { lifekeel_oauth_nonce: nonce.value },
   })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('POST /auth/google/exchange: 409 + no user inserted when tenant_id "sarah" already exists', async () => {
-    const { app, users } = await buildApp(['sarah'])
-    const state = signState({ provider: 'google' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(409)
-    expect(res.json().error).toMatch(/already taken/i)
-    expect(users).toHaveLength(0)
-  })
-
-  it('GET /auth/google/callback: redirects with error=workspace_taken, no user inserted', async () => {
-    const { app, users } = await buildApp(['sarah'])
-    const state = signState({ provider: 'google', app: 'family' })
-
-    const res = await app.inject({
-      method: 'GET',
-      url: `/auth/google/callback?code=c&state=${encodeURIComponent(state)}`,
-    })
-
-    expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toMatch(/error=workspace_taken/)
-    expect(users).toHaveLength(0)
-  })
-
-  it('POST /auth/github/exchange: 409 + no user inserted when tenant_id "sarah" already exists', async () => {
-    const { app, users } = await buildApp(['sarah'])
-    const state = signState({ provider: 'github' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(409)
-    expect(res.json().error).toMatch(/already taken/i)
-    expect(users).toHaveLength(0)
-  })
-
-  it('GET /auth/github/callback: redirects with error=workspace_taken, no user inserted', async () => {
-    const { app, users } = await buildApp(['sarah'])
-    const state = signState({ provider: 'github' })
-
-    const res = await app.inject({
-      method: 'GET',
-      url: `/auth/github/callback?code=c&state=${encodeURIComponent(state)}`,
-    })
-
-    expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toMatch(/error=workspace_taken/)
-    expect(users).toHaveLength(0)
-  })
-
-  it('non-colliding new signup still succeeds on both providers', async () => {
-    const { app: googleApp, users: googleUsers, tenants: googleTenants } = await buildApp([])
-    const googleState = signState({ provider: 'google' })
-    const googleRes = await googleApp.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state: googleState },
-    })
-    expect(googleRes.statusCode).toBe(200)
-    expect(googleUsers).toHaveLength(1)
-    expect(googleTenants).toHaveLength(1)
-
-    const { app: githubApp, users: githubUsers } = await buildApp([])
-    const githubState = signState({ provider: 'github' })
-    const githubRes = await githubApp.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state: githubState },
-    })
-    expect(githubRes.statusCode).toBe(200)
-    expect(githubUsers).toHaveLength(1)
-  })
-})
-
-describe('KEEL-005: OAuth merge onto an existing account requires a verified email', () => {
-  beforeEach(() => {
-    googleVerifiedEmail = true
-    githubEmailVerified = true
-    stubFetch()
-  })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  const existingUserByEmail = {
-    id: 'existing-1',
-    email: 'sarah@gmail.com',
-    tenant_id: 'sarah-family',
-    roles: ['admin'],
+  const location = new URL(res.headers.location as string)
+  const fragment = new URLSearchParams(location.hash.slice(1))
+  return {
+    location,
+    error: location.searchParams.get('error'),
+    token: fragment.get('token'),
+    mfaToken: fragment.get('mfa_token'),
   }
-  const existingUserByExternalId = {
-    id: 'existing-2',
-    email: 'someone-else@example.com',
-    tenant_id: 'other-family',
-    roles: ['admin'],
-    external_id: 'google-1',
-    external_provider: 'google',
-  }
+}
 
-  it('Google: unverified email matched by email alone is rejected (409), user untouched', async () => {
-    googleVerifiedEmail = false
-    const { app, users } = await buildApp([], [existingUserByEmail])
-    const state = signState({ provider: 'google' })
+const users = () => db.collection('users')
+const addUser = (doc: Record<string, unknown>) =>
+  users().insertOne({ id: 'u-existing', tenant_id: 't-existing', roles: ['admin'], email, ...doc })
 
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(403)
-    expect(res.json().error).toMatch(/not verified/i)
-    expect(users[0]?.['external_id']).toBeUndefined()
+describe.each(['google', 'github'] as const)('%s: new account', (provider) => {
+  it('creates a household with the same fields as password signup', async () => {
+    const { token, location } = await signIn(provider)
+    expect(location.origin).toBe('https://app.lifekeel.si')
+    const ctx = await auth.verify(token!)
+    expect(ctx.tenant_id).toBe('sarah')
+    const tenant = await db.collection('tenants').findOne({ tenant_id: 'sarah' })
+    expect(tenant).toMatchObject({ plan: 'free', status: 'active', country: 'GB' })
+    // Without a billing block the credit gate and trial expiry never applied.
+    expect(tenant?.['billing']).toMatchObject({ credits_balance: 10 })
   })
 
-  it('Google: verified email matched by email alone merges successfully', async () => {
-    googleVerifiedEmail = true
-    const { app, users } = await buildApp([], [existingUserByEmail])
-    const state = signState({ provider: 'google' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(200)
-    expect(users[0]?.['external_id']).toBe('google-1')
-    expect(users[0]?.['email_verified']).toBe(true)
+  it('never joins a household that already holds the id', async () => {
+    await db.collection('tenants').insertOne({ tenant_id: 'sarah', status: 'active' })
+    const { token } = await signIn(provider)
+    const ctx = await auth.verify(token!)
+    expect(ctx.tenant_id).toMatch(/^sarah-[0-9a-f]{6}$/)
+    expect(await users().countDocuments({ tenant_id: 'sarah' })).toBe(0)
   })
 
-  it('Google: match via already-linked external_id+provider merges regardless of verified_email', async () => {
-    googleVerifiedEmail = false
-    const { app } = await buildApp([], [existingUserByExternalId])
-    const state = signState({ provider: 'google' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(200)
+  it('is refused when the provider has not verified the address', async () => {
+    verified = false
+    expect((await signIn(provider)).error).toBe('email_not_verified')
+    expect(await users().countDocuments({})).toBe(0)
+    expect(await db.collection('tenants').countDocuments({})).toBe(0)
   })
 
-  it('Google: GET /auth/google/callback redirects with error=email_not_verified when unverified', async () => {
-    googleVerifiedEmail = false
-    const { app, users } = await buildApp([], [existingUserByEmail])
-    const state = signState({ provider: 'google', app: 'family' })
-
-    const res = await app.inject({
-      method: 'GET',
-      url: `/auth/google/callback?code=c&state=${encodeURIComponent(state)}`,
-    })
-
-    expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toMatch(/error=email_not_verified/)
-    expect(users[0]?.['external_id']).toBeUndefined()
-  })
-
-  it('GitHub: unverified email matched by email alone is rejected (403), user untouched', async () => {
-    githubEmailVerified = false
-    const existingGithubUser = {
-      id: 'existing-3',
-      email: 'sarah@users.example',
-      tenant_id: 'sarah-family',
-      roles: ['admin'],
-    }
-    const { app, users } = await buildApp([], [existingGithubUser])
-    const state = signState({ provider: 'github' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(403)
-    expect(res.json().error).toMatch(/not verified/i)
-    expect(users[0]?.['external_id']).toBeUndefined()
-  })
-
-  it('GitHub: verified email matched by email alone merges successfully', async () => {
-    githubEmailVerified = true
-    const existingGithubUser = {
-      id: 'existing-4',
-      email: 'sarah@users.example',
-      tenant_id: 'sarah-family',
-      roles: ['admin'],
-    }
-    const { app, users } = await buildApp([], [existingGithubUser])
-    const state = signState({ provider: 'github' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(200)
-    expect(users[0]?.['external_id']).toBe('99')
-  })
-
-  it('GitHub: match via already-linked external_id+provider merges regardless of verified flag', async () => {
-    githubEmailVerified = false
-    const existingGithubUser = {
-      id: 'existing-5',
-      email: 'someone-else@example.com',
-      tenant_id: 'other-family',
-      roles: ['admin'],
-      external_id: '99',
-      external_provider: 'github',
-    }
-    const { app } = await buildApp([], [existingGithubUser])
-    const state = signState({ provider: 'github' })
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state },
-    })
-
-    expect(res.statusCode).toBe(200)
-  })
-})
-
-describe('signups_enabled kill-switch covers OAuth account creation', () => {
-  const signupsClosed = { key: 'global', signups_enabled: false }
-  const linkedGoogleUser = {
-    id: 'existing-6',
-    email: 'back@gmail.com',
-    tenant_id: 'back-family',
-    roles: ['admin'],
-    external_id: 'google-1',
-    external_provider: 'google',
-  }
-
-  beforeEach(() => {
-    googleVerifiedEmail = true
-    githubEmailVerified = true
-    // getPlatformConfig caches 10s module-wide — earlier describes cached
-    // the enabled defaults; reset so the closed config actually reads.
+  it('is refused while signups are closed, or when an invite is required', async () => {
+    vi.stubEnv('INVITE_CODE_REQUIRED', 'true')
+    expect((await signIn(provider)).error).toBe('invite_required')
+    await db.collection('platform_config').insertOne({ key: 'global', signups_enabled: false })
     invalidatePlatformConfigCache()
-    stubFetch()
+    expect((await signIn(provider)).error).toBe('signups_disabled')
+    expect(await users().countDocuments({})).toBe(0)
   })
+})
 
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('Google exchange: 503 and no user inserted when signups are disabled', async () => {
-    const { app, users } = await buildApp([], [], signupsClosed)
-    const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state: signState({ provider: 'google' }) },
+describe.each(['google', 'github'] as const)('%s: existing account', (provider) => {
+  it('links by a verified email', async () => {
+    await addUser({ email_verified: true })
+    const { token } = await signIn(provider)
+    expect((await auth.verify(token!)).user_id).toBe('u-existing')
+    expect(await users().findOne({ id: 'u-existing' })).toMatchObject({
+      external_id: IDENTITY[provider],
+      external_provider: provider,
     })
-    expect(res.statusCode).toBe(503)
-    expect(users).toHaveLength(0)
   })
 
-  it('Google callback: redirects with error=signups_disabled, no user inserted', async () => {
-    const { app, users } = await buildApp([], [], signupsClosed)
-    const state = signState({ provider: 'google', app: 'family' })
+  it('does not link by an unverified email', async () => {
+    verified = false
+    await addUser({ email_verified: true })
+    expect((await signIn(provider)).error).toBe('email_not_verified')
+    expect((await users().findOne({ id: 'u-existing' }))?.['external_id']).toBeUndefined()
+  })
+
+  it('signs in an already linked identity whatever the email says', async () => {
+    verified = false
+    await addUser({
+      email: 'other@example.com',
+      external_id: IDENTITY[provider],
+      external_provider: provider,
+    })
+    expect((await auth.verify((await signIn(provider)).token!)).user_id).toBe('u-existing')
+  })
+})
+
+describe('which account wins', () => {
+  it('prefers the linked identity over another account with the same email', async () => {
+    await addUser({ email_verified: true })
+    await users().insertOne({
+      id: 'u-linked',
+      tenant_id: 't-linked',
+      roles: ['admin'],
+      email: 'old@example.com',
+      external_id: IDENTITY.google,
+      external_provider: 'google',
+    })
+    expect((await auth.verify((await signIn()).token!)).user_id).toBe('u-linked')
+  })
+
+  it('does not join an active account whose address was never confirmed', async () => {
+    // It may be a typo. Joining would show this person someone else's family.
+    await addUser({ email_verified: false, password_hash: 'h', salt: 's' })
+    expect((await signIn()).error).toBe('email_unconfirmed')
+    expect(await users().findOne({ id: 'u-existing' })).toMatchObject({ password_hash: 'h' })
+  })
+
+  it('finishes an unverified signup and drops the password someone else may have set', async () => {
+    await addUser({
+      email_verified: false,
+      registration_status: 'pending',
+      registration_version: 'v1',
+      password_hash: 'attacker',
+      salt: 's',
+    })
+    expect((await signIn()).token).toBeTruthy()
+    const after = await users().findOne({ id: 'u-existing' })
+    expect(after).toMatchObject({
+      registration_status: 'active',
+      email_verified: true,
+      password_hash: '',
+    })
+    expect(after?.['registration_version']).toBeUndefined()
+  })
+
+  it.each(['suspended', 'removed', 'erased'])('refuses a %s account', async (status) => {
+    await addUser({ email_verified: true, status })
+    const res = await signIn()
+    expect(res.error).toBe('account_unavailable')
+    expect(res.token).toBeNull()
+  })
+
+  it.each(['google', 'github'] as const)('%s asks for the second factor', async (provider) => {
+    await addUser({ email_verified: true, mfa_enabled: true, mfa_secret: 'x' })
+    const res = await signIn(provider)
+    expect(res.token).toBeNull()
+    expect((await auth.verify(res.mfaToken!)).mfa_pending).toBe(true)
+  })
+})
+
+describe('the round trip belongs to one browser', () => {
+  it('refuses a callback without the cookie the login leg set', async () => {
+    const { state } = await start('google')
     const res = await app.inject({
       method: 'GET',
       url: `/auth/google/callback?code=c&state=${encodeURIComponent(state)}`,
     })
-    expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toMatch(/error=signups_disabled/)
-    expect(users).toHaveLength(0)
+    expect(res.headers.location).toContain('error=invalid_oauth_state')
+    expect(await users().countDocuments({})).toBe(0)
   })
 
-  it('GitHub exchange + callback: 503 / error=signups_disabled, no user inserted', async () => {
-    const { app, users } = await buildApp([], [], signupsClosed)
-    const exchange = await app.inject({
-      method: 'POST',
-      url: '/auth/github/exchange',
-      payload: { code: 'c', state: signState({ provider: 'github' }) },
-    })
-    expect(exchange.statusCode).toBe(503)
-
-    const callback = await app.inject({
-      method: 'GET',
-      url: `/auth/github/callback?code=c&state=${encodeURIComponent(signState({ provider: 'github' }))}`,
-    })
-    expect(callback.statusCode).toBe(302)
-    expect(callback.headers.location).toMatch(/error=signups_disabled/)
-    expect(users).toHaveLength(0)
-  })
-
-  it('existing OAuth users still sign in while signups are disabled', async () => {
-    const { app } = await buildApp([], [linkedGoogleUser], signupsClosed)
+  it('refuses a state issued for the other provider', async () => {
+    const { state, nonce } = await start('github')
     const res = await app.inject({
-      method: 'POST',
-      url: '/auth/google/exchange',
-      payload: { code: 'c', state: signState({ provider: 'google' }) },
+      method: 'GET',
+      url: `/auth/google/callback?code=c&state=${encodeURIComponent(state)}`,
+      cookies: { lifekeel_oauth_nonce: nonce.value },
     })
-    expect(res.statusCode).toBe(200)
+    expect(res.headers.location).toContain('error=invalid_oauth_provider')
+  })
+
+  it('restarts on the callback host once when reached through another one', async () => {
+    const via = (url: string) =>
+      app.inject({ method: 'GET', url, headers: { host: 'proxy.example' } })
+    const first = await via('/auth/google/login?app_host=app.lifekeel.si')
+    expect(first.headers.location).toBe(
+      'http://localhost:3001/auth/google/login?app_host=app.lifekeel.si&bound=1',
+    )
+    const second = await via('/auth/google/login?bound=1')
+    expect(second.headers.location).toContain('https://accounts.google.com/')
+  })
+
+  it('sends an unlisted app host to the default app', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/auth/google/callback?error=${encodeURIComponent('a&b')}&state=${Buffer.from(
+        JSON.stringify({ app_host: 'evil.example' }),
+      ).toString('base64url')}.x`,
+    })
+    expect(res.headers.location).toBe('http://localhost:3002/login?error=a%26b')
   })
 })

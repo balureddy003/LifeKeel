@@ -18,6 +18,7 @@ import Fastify from 'fastify'
 const stripeMocks = vi.hoisted(() => ({
   subscriptionsRetrieve: vi.fn(),
   checkoutCreate: vi.fn(),
+  portalCreate: vi.fn(),
   // The plan's price is found by lookup_key (definitions/stripe-config.yaml).
   pricesList: vi.fn(async () => ({ data: [{ id: 'price_from_lookup_key' }] })),
 }))
@@ -28,7 +29,7 @@ vi.mock('stripe', () => ({
       subscriptions: { retrieve: stripeMocks.subscriptionsRetrieve },
       prices: { list: stripeMocks.pricesList },
       checkout: { sessions: { create: stripeMocks.checkoutCreate } },
-      billingPortal: { sessions: { create: vi.fn() } },
+      billingPortal: { sessions: { create: stripeMocks.portalCreate } },
       webhooks: { constructEvent: vi.fn() },
     }
   }),
@@ -54,10 +55,10 @@ function makeDb(
   return { collection: (name: string) => (name === 'tenants' ? tenantCol : genericCol) } as any
 }
 
-async function buildApp(db: any) {
+async function buildApp(db: any, roles: string[] = ['admin']) {
   const app = Fastify()
   app.addHook('onRequest', async (request) => {
-    ;(request as any).authContext = { tenant_id: TENANT, user_id: 'user-1' }
+    ;(request as any).authContext = { tenant_id: TENANT, user_id: 'user-1', roles }
   })
   registerBillingRoutes(app, db)
   return app
@@ -158,7 +159,7 @@ describe('POST /billing/checkout — existing subscription guard', () => {
     expect(res.json().checkout_url).toBe('https://checkout.stripe.test/session')
     const tenantsCol = db.collection('tenants')
     expect(tenantsCol.updateOne).toHaveBeenCalledWith(
-      { tenant_id: TENANT },
+      { tenant_id: TENANT, stripe_subscription_id: 'sub_dead' },
       { $unset: { stripe_subscription_id: '' } },
     )
     expect(stripeMocks.checkoutCreate).toHaveBeenCalledTimes(1)
@@ -227,5 +228,105 @@ describe('POST /billing/checkout — existing subscription guard', () => {
     expect(res.statusCode).toBe(503)
     expect(res.json().error).toContain('not set up')
     expect(stripeMocks.checkoutCreate).not.toHaveBeenCalled()
+  })
+
+  it('starts no second checkout when Stripe cannot say whether the plan is live', async () => {
+    stripeMocks.subscriptionsRetrieve.mockRejectedValue(new Error('socket hang up'))
+    const db = makeDb({
+      tenant_id: TENANT,
+      stripe_subscription_id: 'sub_live',
+      billing: { currency: 'GBP' },
+    })
+    const app = await buildApp(db)
+    const res = await app.inject({
+      method: 'POST',
+      url: '/billing/checkout',
+      payload: { plan: 'starter' },
+    })
+    expect(res.statusCode).toBe(502)
+    expect(db.collection('tenants').updateOne).not.toHaveBeenCalled()
+    expect(stripeMocks.checkoutCreate).not.toHaveBeenCalled()
+  })
+
+  it('treats a subscription Stripe has never heard of as gone', async () => {
+    stripeMocks.subscriptionsRetrieve.mockRejectedValue(
+      Object.assign(new Error('No such subscription'), {
+        code: 'resource_missing',
+        statusCode: 404,
+      }),
+    )
+    const app = await buildApp(
+      makeDb({
+        tenant_id: TENANT,
+        stripe_subscription_id: 'sub_gone',
+        billing: { currency: 'GBP' },
+      }),
+    )
+    const res = await app.inject({
+      method: 'POST',
+      url: '/billing/checkout',
+      payload: { plan: 'starter' },
+    })
+    expect(res.statusCode).toBe(200)
+  })
+
+  it('refuses a view-only member on checkout, credit packs and the portal', async () => {
+    const app = await buildApp(
+      makeDb({ tenant_id: TENANT, stripe_customer_id: 'cus_1', billing: { currency: 'GBP' } }),
+      ['viewer'],
+    )
+    const { packs } = (await app.inject('/billing/credit-packs')).json() as {
+      packs: Array<{ id: string }>
+    }
+    for (const [url, payload] of [
+      ['/billing/checkout', { plan: 'starter' }],
+      ['/billing/credits/purchase', { pack_id: packs[0]!.id }],
+      ['/billing/portal', {}],
+    ] as const) {
+      const res = await app.inject({ method: 'POST', url, payload })
+      expect(res.statusCode, url).toBe(403)
+    }
+    expect(stripeMocks.checkoutCreate).not.toHaveBeenCalled()
+    expect(stripeMocks.portalCreate).not.toHaveBeenCalled()
+  })
+
+  it('buys credits as the existing customer and returns to a real page', async () => {
+    const app = await buildApp(
+      makeDb({ tenant_id: TENANT, stripe_customer_id: 'cus_1', billing: { currency: 'GBP' } }),
+    )
+    const { packs } = (await app.inject('/billing/credit-packs')).json() as {
+      packs: Array<{ id: string }>
+    }
+    const res = await app.inject({
+      method: 'POST',
+      url: '/billing/credits/purchase',
+      payload: { pack_id: packs[0]!.id, cancel_url: 'javascript:alert(1)' },
+    })
+    expect(res.statusCode).toBe(200)
+    const args = stripeMocks.checkoutCreate.mock.calls[0]?.[0] as Record<string, string>
+    expect(args['customer']).toBe('cus_1')
+    expect(args['customer_email']).toBeUndefined()
+    expect(new URL(args['success_url']!).pathname).toBe('/upgrade')
+    expect(new URL(args['cancel_url']!).pathname).toBe('/upgrade')
+  })
+
+  it('answers 4xx, not 500, to an empty or mistyped body', async () => {
+    const app = await buildApp(makeDb())
+    for (const [url, payload] of [
+      ['/billing/checkout', 'null'],
+      ['/billing/credits/purchase', 'null'],
+      ['/billing/portal', 'null'],
+      ['/billing/redeem-promo-code', 'null'],
+      ['/billing/redeem-promo-code', '{"code":42}'],
+    ] as const) {
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        headers: { 'content-type': 'application/json' },
+        payload,
+      })
+      expect(res.statusCode, `${url} ${payload}`).toBeGreaterThanOrEqual(400)
+      expect(res.statusCode, `${url} ${payload}`).toBeLessThan(500)
+    }
   })
 })

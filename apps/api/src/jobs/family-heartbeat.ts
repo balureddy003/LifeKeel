@@ -41,6 +41,7 @@ import {
   type DomainDigestLine,
 } from '../domains/summary.js'
 import { isKindMuted } from '../delivery/notification-catalogue.js'
+import { HOUSEHOLD_VISIBLE_INSIGHTS } from '../family/insight-visibility.js'
 import { renderPlaybook, type LifeEventType } from '../life-events/render-playbook.js'
 import type { FinancialProfile } from '../routes/family-financial-profile.js'
 
@@ -208,7 +209,13 @@ export async function runFamilyHeartbeat(
     const [events, history, insights, profileDoc] = await Promise.all([
       findAll(db, tenantId, 'readiness_events'),
       findAll(db, tenantId, 'family_readiness_history'),
-      safe(db.collection('insights').find({ tenant_id: tenantId }).toArray(), [] as AnyDoc[]),
+      safe(
+        db
+          .collection('insights')
+          .find({ tenant_id: tenantId, ...HOUSEHOLD_VISIBLE_INSIGHTS })
+          .toArray(),
+        [] as AnyDoc[],
+      ),
       safe(getTenantCollection<AnyDoc>(db, 'family_financial_profile', tenantId).findOne({}), null),
     ])
 

@@ -30,7 +30,11 @@ export default function LoginPage() {
     const code = new URLSearchParams(window.location.search).get('error')
     if (!code) return
     const messages: Record<string, string> = {
-      workspace_taken: 'That workspace name is already taken — try signing in, or contact support.',
+      email_unconfirmed:
+        'There is already an account with this email, but the address was never confirmed. Sign in with your password, or use “Forgot password” to confirm it.',
+      invite_required:
+        'You need an invite code to create an account. Sign up with your email instead.',
+      account_unavailable: 'This account cannot be used to sign in. Contact support for help.',
       email_not_verified:
         'Your provider could not verify that email address. Try another sign-in method.',
       signups_disabled: 'New accounts are temporarily closed — sign in if you already have one.',

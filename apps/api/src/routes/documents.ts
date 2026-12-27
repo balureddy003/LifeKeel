@@ -51,7 +51,15 @@ import {
   wakeScanWorker,
 } from '../documents/pipeline.js'
 import { beginFencedDelete, isPipelineRow } from '../documents/deletion.js'
-import { objectStore, attachmentDisposition } from '../documents/r2.js'
+import { objectStore, inlineDisposition } from '../documents/r2.js'
+import {
+  addReviewedPolicy,
+  policyMemberError,
+  readReviewedPolicy,
+  type ReviewedPolicyBody,
+} from '../family/reviewed-policy.js'
+import { markBriefsStale } from '../briefs/briefs.js'
+import { isCalendarDate } from '../validation/calendar-date.js'
 import { CATEGORIES } from '../extraction/schema.js'
 import {
   applyReview,
@@ -73,7 +81,6 @@ import {
   mapExtractedFieldsToProfileSuggestions,
   isApplicableProfilePath,
   mapExtractedFieldsToPolicySuggestion,
-  type PolicyType,
 } from '../ocr/profile-mapping.js'
 import { effectivePlan, hasFeature } from '../entitlements.js'
 import { recordInsightAction } from '../insights/insight-attribution.js'
@@ -633,8 +640,10 @@ export function registerDocumentRoutes(
     async (req, reply) => {
       const { tenant_id } = req.authContext
       const renewal = req.body?.renewal_date
-      if (renewal !== undefined && renewal !== null && !/^\d{4}-\d{2}-\d{2}$/.test(renewal)) {
-        return reply.status(400).send({ error: 'renewal_date must be YYYY-MM-DD or null' })
+      if (renewal !== undefined && renewal !== null && !isCalendarDate(renewal)) {
+        return reply
+          .status(400)
+          .send({ error: 'renewal_date must be a real date (YYYY-MM-DD) or null' })
       }
       if (!(await requireDocumentEditor(db, req, reply))) return
       const documents = getTenantCollection<DocumentRecord>(db, 'documents', tenant_id)
@@ -691,13 +700,7 @@ export function registerDocumentRoutes(
             'application/octet-stream',
         ),
       )
-      reply.header(
-        'Content-Disposition',
-        attachmentDisposition(String(doc['filename'] ?? 'document')).replace(
-          /^attachment/,
-          'inline',
-        ),
-      )
+      reply.header('Content-Disposition', inlineDisposition(String(doc['filename'] ?? 'document')))
       return reply.send(bytes)
     },
   )
@@ -886,8 +889,9 @@ export function registerDocumentRoutes(
         (doc['category'] as string) ?? 'other',
         view.ok ? view.fields : {},
       )
-      const requestedPaths = new Set(
-        (req.body.paths ?? suggestions.map((s) => s.path)).filter(isApplicableProfilePath),
+      const asked: unknown = req.body?.paths ?? suggestions.map((s) => s.path)
+      const requestedPaths = new Set<unknown>(
+        Array.isArray(asked) ? asked.filter(isApplicableProfilePath) : [],
       )
       const toApply = suggestions.filter((s) => requestedPaths.has(s.path))
       if (toApply.length === 0) {
@@ -931,7 +935,10 @@ export function registerDocumentRoutes(
       )
       const update: Record<string, unknown> = { updated_at: new Date() }
       for (const s of toApply) update[s.path] = s.valueMinor
-      await profiles.updateOne({}, { $set: update }, { upsert: true })
+      // The version moves on, so a profile form opened before this gets a
+      // conflict instead of saving its older figures over these.
+      await profiles.updateOne({}, { $set: update, $inc: { version: 1 } }, { upsert: true })
+      await markBriefsStale(db, tenant_id).catch(() => 0)
 
       if (checked.candidates) {
         const used = new Set(toApply.map((s) => s.sourceField))
@@ -1016,29 +1023,7 @@ export function registerDocumentRoutes(
   // the user-confirmed apply re-runs detector evaluation in-request via
   // regenerateInsights() — a new policy is exactly the kind of change
   // (renewal windows, cover gaps) the detectors reason about.
-  const POLICY_TYPES = new Set<PolicyType>([
-    'life',
-    'income_protection',
-    'health',
-    'critical_illness',
-    'car',
-    'home',
-    'travel',
-  ])
-  interface ApplyPolicyBody {
-    type?: string
-    provider?: string
-    coverageAmountMinor?: number
-    monthlyPremiumMinor?: number
-    renewalDate?: string
-    policyNumber?: string
-    contactPhone?: string
-    contactEmail?: string
-    // PRD-110: optional roster-member attribution — only ever user-picked
-    // in the review card, never guessed from the document.
-    memberId?: string
-  }
-  fastify.post<{ Params: { id: string }; Body: ApplyPolicyBody }>(
+  fastify.post<{ Params: { id: string }; Body: ReviewedPolicyBody }>(
     '/documents/:id/apply-policy',
     async (req, reply) => {
       if (
@@ -1060,41 +1045,11 @@ export function registerDocumentRoutes(
       const checked = await gate(tenant_id, doc, [])
       if (!checked.ok) return reply.status(checked.status).send(checked.body)
 
-      const {
-        type,
-        provider,
-        coverageAmountMinor,
-        monthlyPremiumMinor,
-        renewalDate,
-        policyNumber,
-        memberId,
-        contactPhone,
-        contactEmail,
-      } = req.body
-      if (!type || !POLICY_TYPES.has(type as PolicyType)) {
-        return reply.status(400).send({ error: 'A valid policy type is required' })
-      }
-      if (!provider || !provider.trim()) {
-        return reply.status(400).send({ error: 'A provider name is required' })
-      }
-
-      const policy: Record<string, unknown> = {
-        type,
-        provider: provider.trim(),
-        coverage_amount_minor:
-          Number.isFinite(coverageAmountMinor) && (coverageAmountMinor as number) >= 0
-            ? coverageAmountMinor
-            : 0,
-        monthly_premium_minor:
-          Number.isFinite(monthlyPremiumMinor) && (monthlyPremiumMinor as number) >= 0
-            ? monthlyPremiumMinor
-            : 0,
-      }
-      if (renewalDate) policy['renewal_date'] = renewalDate
-      if (policyNumber) policy['policy_number'] = policyNumber
-      if (contactPhone?.trim()) policy['contact_phone'] = contactPhone.trim()
-      if (contactEmail?.trim()) policy['contact_email'] = contactEmail.trim()
-      if (typeof memberId === 'string' && memberId.trim()) policy['member_id'] = memberId.trim()
+      const draft = readReviewedPolicy(req.body)
+      if ('error' in draft) return reply.status(400).send({ error: draft.error })
+      const memberError = await policyMemberError(db, tenant_id, draft.policy)
+      if (memberError) return reply.status(400).send({ error: memberError })
+      const { type, provider, policy_number: policyNumber } = draft.policy
 
       // Provenance for the policy: the document, the person who submitted the
       // reviewed draft, and the weakest grounding among the fields it was drafted from.
@@ -1114,16 +1069,7 @@ export function registerDocumentRoutes(
         policies: 1,
       })
 
-      const profiles = getTenantCollection<Record<string, unknown>>(
-        db,
-        'family_financial_profile',
-        tenant_id,
-      )
-      await profiles.updateOne(
-        {},
-        { $push: { policies: policy }, $set: { updated_at: new Date() } },
-        { upsert: true },
-      )
+      const { policy } = await addReviewedPolicy(db, tenant_id, draft.policy)
 
       // See the matching comment in apply-to-profile above.
       await documents.updateOne({ id: req.params.id }, { $set: { feed_dismissed: true } })

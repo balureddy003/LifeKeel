@@ -36,6 +36,7 @@ import { FreeTierPolicy, createLogger } from '@lifekeel/platform'
 import { ActionExecutor, previewActions } from '../actions/action-executor.js'
 import type { ActionReceipt } from '@lifekeel/workflows'
 import { getAuditLogger } from '../audit/audit-log.js'
+import { HOUSEHOLD_VISIBLE_INSIGHTS } from '../family/insight-visibility.js'
 import { randomUUID, createHash } from 'node:crypto'
 
 const log = createLogger({ service: 'auto-execute-trusted', version: '0.0.0' })
@@ -108,11 +109,13 @@ export async function runAutoExecuteTrusted(
       .find({
         tenant_id: tenantId,
         state: { $in: ['identified', 'sent'] },
+        ...HOUSEHOLD_VISIBLE_INSIGHTS,
         created_at: { $lte: graceBefore },
         $or: [{ workflow_id: { $in: trustedScopes } }, { detector_id: { $in: trustedScopes } }],
       })
       .sort({ created_at: 1 })
-      .limit(limit)
+      // Never approve past the monthly allowance in one pass.
+      .limit(quota.limit === null ? limit : Math.min(limit, quota.limit - used))
       .toArray()
 
     for (const insight of candidates) {

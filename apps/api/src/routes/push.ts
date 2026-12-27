@@ -14,6 +14,10 @@
  * enableWebPush/enableMobilePush puts the channel in the tenant's list
  * without touching other preferences.
  *
+ * `refresh: true` is the app re-registering a device that is already
+ * subscribed (on launch). It records whose device it is and changes no
+ * preference, so it can't turn back on what the family turned off.
+ *
  * Security: subscribe/unsubscribe require JWT auth; tenant_id from JWT,
  * never from body. /push/vapid-key is safe to expose — the public key is
  * designed to ship to browsers.
@@ -43,14 +47,19 @@ export function registerPushRoutes(
 
   // ── POST /push/subscribe ─────────────────────────────────────────────────
   fastify.post<{
-    Body: { endpoint?: string; keys?: { p256dh?: string; auth?: string } }
+    Body: { endpoint?: string; keys?: { p256dh?: string; auth?: string }; refresh?: boolean }
   }>('/push/subscribe', async (req, reply) => {
-    const { tenant_id } = req.authContext
-    const { endpoint, keys } = req.body ?? {}
+    const { tenant_id, user_id } = req.authContext
+    const { endpoint, keys, refresh } = req.body ?? {}
     if (!endpoint || typeof endpoint !== 'string' || !endpoint.startsWith('https://')) {
       return reply.code(400).send({ error: 'endpoint must be a valid https URL' })
     }
-    if (!keys?.p256dh || !keys?.auth) {
+    if (
+      !keys?.p256dh ||
+      !keys?.auth ||
+      typeof keys.p256dh !== 'string' ||
+      typeof keys.auth !== 'string'
+    ) {
       return reply.code(400).send({ error: 'keys.p256dh and keys.auth are required' })
     }
     if (!deliveryRouter) {
@@ -61,8 +70,8 @@ export function registerPushRoutes(
       endpoint,
       keys: { p256dh: keys.p256dh, auth: keys.auth },
     }
-    await deliveryRouter.savePushSubscription(tenant_id, subscription)
-    await deliveryRouter.enableWebPush(tenant_id)
+    await deliveryRouter.savePushSubscription(tenant_id, user_id, subscription)
+    if (refresh !== true) await deliveryRouter.enableWebPush(tenant_id)
     log.info({ tenant_id }, 'Web push subscription saved')
     return { ok: true }
   })
@@ -90,10 +99,10 @@ export function registerPushRoutes(
   // native client (or Expo app) registers its push token here once it has OS
   // notification permission.
   fastify.post<{
-    Body: { token?: string; platform?: string }
+    Body: { token?: string; platform?: string; refresh?: boolean }
   }>('/push/mobile/subscribe', async (req, reply) => {
-    const { tenant_id } = req.authContext
-    const { token, platform } = req.body ?? {}
+    const { tenant_id, user_id } = req.authContext
+    const { token, platform, refresh } = req.body ?? {}
     if (!token || typeof token !== 'string' || token.length < 10 || token.length > 512) {
       return reply.code(400).send({ error: 'token must be a valid push token string' })
     }
@@ -102,10 +111,11 @@ export function registerPushRoutes(
     }
     await deliveryRouter.saveMobilePushToken(
       tenant_id,
+      user_id,
       token,
       platform === 'ios' || platform === 'android' ? platform : undefined,
     )
-    await deliveryRouter.enableMobilePush(tenant_id)
+    if (refresh !== true) await deliveryRouter.enableMobilePush(tenant_id)
     log.info({ tenant_id }, 'Mobile push token saved')
     return { ok: true }
   })

@@ -13,7 +13,7 @@ import { installResendTransport } from './email/transport.js'
  * LifeKeel API Server — Fastify
  *
  * A full copy of kairos-ai's apps/api, trimmed to what LifeKeel (apps/web)
- * actually calls plus the marketing surfaces (blog, case studies, growth
+ * actually calls plus the marketing surfaces (blog, growth
  * events) that support self-serve growth. See SECURITY.md for the full
  * list of routes/crons/packages removed and why.
  *
@@ -25,7 +25,7 @@ import { installResendTransport } from './email/transport.js'
  *
  * Route map (registered further down — search "Modular route handlers"):
  *   /auth/*, /connectors/*, /family*, /documents*, /billing/*, /inbox*,
- *   /insights, /blog/*, /case-studies, /growth/*, /metrics
+ *   /insights, /blog/*, /growth/*, /metrics
  *   GET  /health              — server liveness (unauthenticated)
  */
 
@@ -35,12 +35,18 @@ import cors from '@fastify/cors'
 import rateLimit from '@fastify/rate-limit'
 import { Redis } from 'ioredis'
 import { isDevOrTest, rootSigningSecret } from './auth/signing-key.js'
-import { isSessionTokenRevoked, revokeSessionToken } from './auth/session-revocation.js'
-import { checkAccountLiveness, INACTIVE_USER_STATUSES } from './auth/liveness.js'
+import { revokeSessionToken } from './auth/session-revocation.js'
+import { authenticateSession } from './auth/session-gate.js'
 import { redactUrl, scrubSecrets } from './observability/redact.js'
 import { apiDocsEnabled, collectBootGuards } from './security/boot-guard-registry.js'
 import { registerTurnstile, turnstileConfig } from './security/turnstile.js'
 import { openPrefixes } from './security/public-routes.js'
+import {
+  authorizationAction,
+  authorizationResource,
+  demoMayNotUse,
+} from './security/authorization.js'
+import { registerJsonBodyParser } from './security/json-body.js'
 import multipart from '@fastify/multipart'
 import helmet from '@fastify/helmet'
 import compress from '@fastify/compress'
@@ -54,14 +60,14 @@ import {
   AuthService,
   canPerform,
   extractBearerToken,
-  enforceQuota,
   getAllCircuitBreakers,
-  QuotaExceededError,
   validateLicenseKey,
   createLogger,
   initTelemetry,
-  type ProductAction,
-  type ProductResource,
+  LlmResponseCache,
+  MongoLlmCacheStore,
+  LlmBudgetGuard,
+  LocalEmbeddingProvider,
 } from '@lifekeel/platform'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -83,12 +89,6 @@ import {
   readSessionCookie,
 } from './auth/session-cookie.js'
 import { registerSocialAuthRoutes } from './routes/auth-social.js'
-import {
-  LlmResponseCache,
-  MongoLlmCacheStore,
-  LlmBudgetGuard,
-  LocalEmbeddingProvider,
-} from '@lifekeel/platform'
 import {
   ScoreCalibrator,
   IntentClassifier,
@@ -123,7 +123,6 @@ import {
   sandboxMiddleware,
   sandboxWriteMiddleware,
 } from './middleware/sandbox.js'
-import { registerCaseStudyRoutes } from './routes/case-studies.js'
 import { registerDocumentRoutes } from './routes/documents.js'
 import { registerVaultRoutes } from './routes/vault.js'
 import { registerAuditLogRoutes } from './routes/audit-log.js'
@@ -643,8 +642,10 @@ await app.register(compress)
 // and a global error handler for consistent { error, code, statusCode } responses
 await app.register(sensible)
 app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
-  // @fastify/sensible errors have .statusCode — use them directly
-  if (error.statusCode) {
+  // 4xx errors (validation, rate limit, @fastify/sensible) are the caller's to
+  // fix, so their message goes back. Anything 5xx is ours: log it, alert, and
+  // return nothing about the internals.
+  if (error.statusCode && error.statusCode < 500) {
     reply.status(error.statusCode).send({
       error: error.message,
       statusCode: error.statusCode,
@@ -662,10 +663,8 @@ app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => 
     fingerprint: `5xx:${request.method}:${route}`,
     tenant_id: request.authContext?.tenant_id,
   })
-  reply.status(500).send({
-    error: 'Internal server error',
-    statusCode: 500,
-  })
+  const statusCode = error.statusCode ?? 500
+  reply.status(statusCode).send({ error: 'Internal server error', statusCode })
 })
 
 // OpenAPI/Swagger — auto-generates API docs from Zod schemas.
@@ -743,22 +742,7 @@ registerTurnstile(app, { config: () => turnstileConfig(process.env, deploymentCo
 await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } })
 registerApiVersioning(app)
 
-// Preserve exact JSON bytes for webhook HMAC verification before Fastify parses
-// the body. Non-JSON payloads keep the default parsers.
-// Empty body guard: many POST routes (e.g. POST /delivery/test) send no body
-// but still set Content-Type: application/json. JSON.parse('') throws, which
-// would 500 before the route handler ever runs. Treat empty/whitespace-only
-// bodies as {} so these trigger-only POSTs work correctly.
-app.removeContentTypeParser('application/json')
-app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {
-  ;(request as unknown as { rawBody?: Buffer }).rawBody = body as Buffer
-  try {
-    const text = (body as Buffer).toString('utf8')
-    done(null, text.trim() === '' ? {} : JSON.parse(text))
-  } catch (err) {
-    done(err as Error)
-  }
-})
+registerJsonBodyParser(app)
 
 // ─── Auth middleware ──────────────────────────────────────────────────────────
 
@@ -786,32 +770,16 @@ app.addHook('onRequest', async (request, reply) => {
     const bearer = extractBearerToken(request.headers.authorization)
     const opportunistic = bearer ?? readSessionCookie(request)
     if (opportunistic) {
-      try {
-        const ctx = await auth.verify(opportunistic)
-        // The open route may still consume authContext (dual-mode
-        // behaviour), so a cryptographically valid token must clear the
-        // same liveness bar as the gated path — an MFA-pending token, a
-        // suspended user, a revoked session, or a deleted/suspended
-        // tenant must not mint a live context here (UAT D4: a deleted
-        // account's JWT verified fine and was treated as signed in).
-        if (ctx.mfa_pending) throw new Error('mfa_pending token on open route')
-        if (workflowDb) {
-          if (await isSessionTokenRevoked(workflowDb, opportunistic)) throw new Error('signed out')
-          const live = await checkAccountLiveness(
-            workflowDb,
-            { tenant_id: ctx.tenant_id, user_id: ctx.user_id },
-            {
-              ...(ctx.iat !== undefined ? { issuedAtSeconds: ctx.iat } : {}),
-              allowMissingUser: Boolean(ctx.demo) || deploymentConfig.mode === 'dev',
-              skipTenantCheck: deploymentConfig.mode === 'dev',
-            },
-          )
-          if (!live.ok) throw new Error(live.reason)
-        }
-        request.authContext = ctx
-      } catch {
-        /* stay on the public path */
-      }
+      // The open route may still consume authContext (dual-mode behaviour), so
+      // the token must clear the same bar as a protected route (UAT D4: a
+      // deleted account's JWT verified fine and was treated as signed in).
+      const session = await authenticateSession({
+        auth,
+        db: workflowDb,
+        token: opportunistic,
+        devMode: deploymentConfig.mode === 'dev',
+      }).catch(() => null)
+      if (session?.ok) request.authContext = session.ctx
     }
     return
   }
@@ -829,121 +797,61 @@ app.addHook('onRequest', async (request, reply) => {
     return reply.status(403).send({ error: 'Origin not allowed' })
   }
 
-  try {
-    const ctx = await auth.verify(token)
-    // MFA pending tokens are only exchangeable at /auth/mfa/verify — they
-    // must never function as session credentials anywhere else.
-    if (ctx.mfa_pending) return reply.status(401).send({ error: 'MFA verification required' })
-    let authedUser: Record<string, unknown> | null = null
-    if (workflowDb) {
-      // Logout revokes the exact token server-side (R06).
-      if (await isSessionTokenRevoked(workflowDb, token))
-        return reply.status(401).send({ error: 'Session ended' })
-      const user = await workflowDb
-        .collection('users')
-        .findOne(
-          { tenant_id: ctx.tenant_id, id: ctx.user_id },
-          { projection: { status: 1, sessions_revoked_at: 1, last_seen_at: 1 } },
-        )
-      authedUser = user
-      // A token for a user row that no longer exists (deleted, or moved out
-      // of this household) is not a session (R03). Demo and local dev
-      // tokens name synthetic users.
-      if (!user && !ctx.demo && deploymentConfig.mode !== 'dev')
-        return reply.status(401).send({ error: 'Invalid token' })
-      if (user?.['status'] === 'suspended')
-        return reply.status(401).send({ error: 'User suspended' })
-      if (INACTIVE_USER_STATUSES.has(user?.['status'] as string))
-        return reply.status(401).send({ error: 'Session ended' })
-      // Operator session revocation: reject tokens issued before
-      // sessions_revoked_at. JWT iat is seconds; <= guards a token minted
-      // in the same second the revocation landed.
-      const revokedAt = user?.['sessions_revoked_at'] as Date | undefined
-      if (revokedAt && ctx.iat !== undefined && ctx.iat <= Math.floor(revokedAt.getTime() / 1000)) {
-        return reply.status(401).send({ error: 'Session revoked' })
-      }
+  // Anything thrown from here on is a server fault and reaches the error
+  // handler as a 5xx. Only a refused token is a 401 (see auth/session-gate.ts).
+  const session = await authenticateSession({
+    auth,
+    db: workflowDb,
+    token,
+    devMode: deploymentConfig.mode === 'dev',
+  })
+  if (!session.ok) return reply.status(session.status).send({ error: session.error })
+  const { ctx, user } = session
+  const route = request.routeOptions.url
 
-      // Operator-controlled maintenance mode: everything except the
-      // operator console routes gets a 503 — operators must stay able to
-      // reach the API or the flag couldn't be turned back off.
-      if (!request.url.startsWith('/operator/')) {
-        const config = await getPlatformConfig(workflowDb)
-        if (config.maintenance_mode)
-          return reply.status(503).send({ error: 'Maintenance mode — try again shortly' })
-      }
-    }
-    request.authContext = ctx
-
-    // PRD-130: heartbeat for the continuity switch — throttled to one
-    // write per hour per user so an active session costs almost nothing
-    // but a silent organizer is still detectable. Fire-and-forget: a
-    // missed beat skews the inactivity clock by an hour at most, never
-    // blocks a request.
-    if (workflowDb && ctx.user_id) {
-      const lastSeen = authedUser?.['last_seen_at'] as Date | undefined
-      if (!lastSeen || Date.now() - lastSeen.getTime() > 60 * 60 * 1000) {
-        workflowDb
-          .collection('users')
-          .updateOne(
-            { tenant_id: ctx.tenant_id, id: ctx.user_id },
-            { $set: { last_seen_at: new Date() } },
-          )
-          .catch(() => {})
-      }
-    }
-
-    // Demo tenant guard: block access to sensitive operations for demo users.
-    // The demo token carries `demo: true` — even though it has admin roles,
-    // this guard prevents the demo user from accessing connector credentials.
-    // This ensures the demo tenant is isolated from real connector secrets
-    // regardless of what's in the production database.
-    if (ctx.demo) {
-      // Block all access to connector credentials (real provider keys)
-      const isConnectorCreds = request.url.startsWith('/connector-credentials')
-      if (isConnectorCreds) {
-        return reply.status(403).send({ error: 'Demo mode: this operation is not available' })
-      }
-    }
-
-    // Add sandbox context after auth is verified
-    if (workflowDb) {
-      await addSandboxContext(request, reply, workflowDb)
-      // If sandbox mode is active, intercept GET requests and return simulated data
-      const sandboxResult = await sandboxMiddleware(request, reply, workflowDb)
-      if (sandboxResult !== undefined) return sandboxResult
-    }
-
-    const resource = authorizationResource(request.url)
-    const action = authorizationAction(request.method, request.url)
-    if (resource && !canPerform(ctx.roles, resource, action))
-      return reply.status(403).send({ error: `Forbidden: cannot ${action} ${resource}` })
-    if (deploymentConfig.mode !== 'dev') {
-      const tenant = await workflowDb.collection('tenants').findOne({
-        $or: [{ tenant_id: ctx.tenant_id }, { id: ctx.tenant_id }],
-        status: { $in: ['active', 'trial'] },
-      })
-      if (!tenant) return reply.status(403).send({ error: 'Tenant is not provisioned or active' })
-      const quotaResource =
-        request.method === 'POST' && request.url.startsWith('/events') ? 'events' : null
-      if (quotaResource) {
-        try {
-          await enforceQuota(workflowDb, ctx.tenant_id, quotaResource)
-        } catch (error) {
-          if (error instanceof QuotaExceededError)
-            return reply.header('Retry-After', '86400').status(429).send({
-              error: error.message,
-              resource: error.resource,
-              used: error.used,
-              limit: error.limit,
-              upgrade_required: true,
-            })
-          throw error
-        }
-      }
-    }
-  } catch {
-    return reply.status(401).send({ error: 'Invalid token' })
+  // Operator-controlled maintenance mode: everything except the operator
+  // console routes gets a 503. Operators must stay able to reach the API or
+  // the flag couldn't be turned back off.
+  if (workflowDb && !route?.startsWith('/operator/')) {
+    const config = await getPlatformConfig(workflowDb)
+    if (config.maintenance_mode)
+      return reply.status(503).send({ error: 'Maintenance mode — try again shortly' })
   }
+  request.authContext = ctx
+
+  // PRD-130: heartbeat for the continuity switch — throttled to one
+  // write per hour per user so an active session costs almost nothing
+  // but a silent organizer is still detectable. Fire-and-forget: a
+  // missed beat skews the inactivity clock by an hour at most, never
+  // blocks a request.
+  if (workflowDb && ctx.user_id) {
+    const lastSeen = user?.['last_seen_at'] as Date | undefined
+    if (!lastSeen || Date.now() - lastSeen.getTime() > 60 * 60 * 1000) {
+      workflowDb
+        .collection('users')
+        .updateOne(
+          { tenant_id: ctx.tenant_id, id: ctx.user_id },
+          { $set: { last_seen_at: new Date() } },
+        )
+        .catch(() => {})
+    }
+  }
+
+  if (ctx.demo && demoMayNotUse(request.method, route))
+    return reply.status(403).send({ error: 'Demo mode: this operation is not available' })
+
+  // Add sandbox context after auth is verified
+  if (workflowDb) {
+    await addSandboxContext(request, reply, workflowDb)
+    // If sandbox mode is active, intercept GET requests and return simulated data
+    const sandboxResult = await sandboxMiddleware(request, reply, workflowDb)
+    if (sandboxResult !== undefined) return sandboxResult
+  }
+
+  const resource = authorizationResource(route)
+  const action = authorizationAction(request.method, route)
+  if (resource && !canPerform(ctx.roles, resource, action))
+    return reply.status(403).send({ error: `Forbidden: cannot ${action} ${resource}` })
 })
 
 // Sandbox writes that need the parsed body (currently just PUT /auth/profile)
@@ -956,35 +864,6 @@ app.addHook('preHandler', async (request, reply) => {
   if (result !== undefined) return result
 })
 
-function authorizationResource(url: string): ProductResource | null {
-  const segment = url.split('?')[0]?.split('/')[1]
-  const map: Record<string, ProductResource> = {
-    insights: 'insights',
-    goals: 'goals',
-    outcomes: 'goals',
-    detectors: 'detectors',
-    connectors: 'connectors',
-    analytics: 'analytics',
-    team: 'users',
-    settings: 'settings',
-    account: 'settings',
-    reminders: 'insights',
-    export: 'audit',
-    'audit-log': 'audit',
-  }
-  return segment ? (map[segment] ?? null) : null
-}
-
-function authorizationAction(method: string, url: string): ProductAction {
-  if (url.includes('/approve') || url.includes('/dismiss')) return 'approve'
-  if (url.includes('/assign')) return 'assign'
-  if (url.startsWith('/export')) return 'export'
-  if (method === 'GET') return 'read'
-  if (method === 'POST') return 'create'
-  if (method === 'DELETE') return 'delete'
-  return 'update'
-}
-
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 /** POST /auth/token — issue a JWT (dev/demo only; secured in prod by env flag) */
@@ -993,10 +872,10 @@ app.post<{ Body: { tenant_id: string; user_id?: string } }>(
   async (request, reply) => {
     // Any deploy outside local dev/test, not only NODE_ENV=production (R41):
     // this mints an admin token for any tenant named in the body.
-    if (!isDevOrTest() && !process.env['ALLOW_DEMO_TOKENS']) {
+    if (!isDevOrTest() && process.env['ALLOW_DEMO_TOKENS'] !== '1') {
       return reply.status(403).send({ error: 'Demo tokens disabled outside local development' })
     }
-    const { tenant_id, user_id = 'studio_user' } = request.body
+    const { tenant_id, user_id = 'studio_user' } = request.body ?? {}
     if (!tenant_id) return reply.status(400).send({ error: 'tenant_id required' })
     const token = await auth.sign({ sub: user_id, tenant_id, roles: ['admin'] })
     return reply.send({ token, tenant_id, expires_in: '7d' })
@@ -1028,7 +907,7 @@ app.post('/auth/logout', async (request, reply) => {
  *  if acme-corp has real provider connections in the database, a demo visitor
  *  cannot see or use them. */
 app.get('/auth/demo-token', async (_request, reply) => {
-  if (!isDevOrTest() && !process.env['ALLOW_DEMO_TOKENS']) {
+  if (!isDevOrTest() && process.env['ALLOW_DEMO_TOKENS'] !== '1') {
     return reply.status(403).send({ error: 'Demo tokens disabled outside local development' })
   }
   const token = await auth.sign({
@@ -1042,116 +921,6 @@ app.get('/auth/demo-token', async (_request, reply) => {
     tenant_id: 'acme-corp',
     note: 'Demo token — do not use in production',
   })
-})
-
-/** GET / — Studio home page fallback when the Studio app is not deployed */
-app.get('/', async (_request, reply) => {
-  const apiUrl = process.env['API_BASE_URL'] ?? 'http://localhost:3001'
-  return reply.type('text/html').send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LifeKeel Studio</title>
-<style>
-  :root{color-scheme:light dark;}
-  body{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:720px;margin:60px auto;padding:24px;line-height:1.5;background:#fafafa;color:#111;}
-  h1{margin:0 0 8px;font-size:1.6rem;}
-  .subtitle{color:#666;margin-bottom:24px;}
-  .card{background:#fff;border:1px solid #e0e0e0;border-radius:12px;padding:20px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,0.05);}
-  .card h2{margin:0 0 12px;font-size:1.1rem;}
-  .btn{display:inline-block;margin:4px 8px 4px 0;padding:8px 14px;border-radius:8px;background:#111;color:#fff;text-decoration:none;font-size:0.9rem;}
-  .btn:hover{background:#333;}
-  .token-box{background:#f5f5f5;padding:12px;border-radius:8px;word-break:break-all;font-family:monospace;font-size:12px;color:#333;}
-  .hidden{display:none;}
-  .login-prompt{margin-top:24px;}
-  .status{display:inline-block;padding:2px 8px;border-radius:12px;font-size:0.8rem;background:#d1fae5;color:#065f46;margin-left:8px;}
-</style>
-</head>
-<body>
-  <h1>LifeKeel Studio</h1>
-  <p class="subtitle">AI decision platform</p>
-
-  <div class="card" id="authCard">
-    <h2>Authentication <span class="status" id="authStatus">checking...</span></h2>
-    <div id="tokenSection" class="hidden">
-      <p>Logged in as tenant <b id="tenantName">-</b>.</p>
-      <p class="token-box" id="tokenBox">-</p>
-      <button onclick="copyToken()" class="btn">Copy token</button>
-    </div>
-    <div id="loginPrompt" class="login-prompt">
-      <a class="btn" href="${apiUrl}/auth/google/login?app=studio">Sign in with Google</a>
-    </div>
-  </div>
-
-  <div class="card hidden" id="navCard">
-    <h2>Family</h2>
-    <a class="btn" href="/insights" data-api>Insights</a>
-    <a class="btn" href="/family/readiness" data-api>Readiness</a>
-    <a class="btn" href="/family/financial-profile" data-api>Financial Profile</a>
-    <a class="btn" href="/insights/consolidated" data-api>Consolidated Insights</a>
-    <a class="btn" href="/inbox" data-api>Inbox</a>
-  </div>
-
-  <script>
-    function parseHash() {
-      const hash = window.location.hash.slice(1)
-      const params = new URLSearchParams(hash)
-      return {
-        token: params.get('token'),
-        tenant: params.get('tenant')
-      }
-    }
-    function setCookie(name, value, days) {
-      const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toUTCString()
-      document.cookie = name + '=' + encodeURIComponent(value) + '; expires=' + expires + '; path=/; Secure; SameSite=Lax'
-    }
-    function getCookie(name) {
-      const m = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'))
-      return m ? decodeURIComponent(m[2]) : null
-    }
-    function init() {
-      const { token, tenant } = parseHash()
-      const savedToken = getCookie('lifekeel_token') || token
-      const savedTenant = getCookie('lifekeel_tenant') || tenant
-
-      if (token) {
-        setCookie('lifekeel_token', token, 30)
-        if (tenant) setCookie('lifekeel_tenant', tenant, 30)
-        // remove token from URL fragment for cleanliness
-        history.replaceState(null, '', window.location.pathname)
-      }
-
-      if (savedToken) {
-        document.getElementById('authStatus').textContent = 'authenticated'
-        document.getElementById('tokenSection').classList.remove('hidden')
-        document.getElementById('navCard').classList.remove('hidden')
-        document.getElementById('loginPrompt').classList.add('hidden')
-        document.getElementById('tokenBox').textContent = savedToken
-        if (savedTenant) document.getElementById('tenantName').textContent = savedTenant
-
-        // Rewrite nav links to include token as Bearer for convenience
-        document.querySelectorAll('a[data-api]').forEach((a) => {
-          a.addEventListener('click', async (e) => {
-            e.preventDefault()
-            const res = await fetch(a.href, { headers: { Authorization: 'Bearer ' + savedToken } })
-            const text = await res.text()
-            const w = window.open()
-            w.document.write('<pre>' + text.replace(/</g, '&lt;') + '</pre>')
-          })
-        })
-      } else {
-        document.getElementById('authStatus').textContent = 'signed out'
-      }
-    }
-    function copyToken() {
-      const text = document.getElementById('tokenBox').textContent
-      navigator.clipboard.writeText(text)
-    }
-    init()
-  </script>
-</body>
-</html>`)
 })
 
 /** GET /health — unauthenticated liveness probe */
@@ -1236,7 +1005,7 @@ app.get('/pipeline-connectors', async () => ({
 
 // Modular route handlers
 // Trimmed to what LifeKeel (apps/web) actually calls, plus the marketing
-// surfaces (blog, case studies, growth events) that support self-serve
+// surfaces (blog, growth events) that support self-serve
 // growth. Everything else kairos-ai's apps/api serves — trading/property/
 // social verticals, workflows/goals, SCIM, federated learning, the
 // marketplace, teams — isn't reachable from LifeKeel and was removed rather
@@ -1256,7 +1025,6 @@ if (workflowDb) {
   await registerSocialAuthRoutes(app, auth, workflowDb)
 }
 if (workflowDb) {
-  registerCaseStudyRoutes(app, workflowDb)
   registerConnectorCredentialRoutes(app, workflowDb, connectorLoader, eventGenerator, engine)
   registerBillingRoutes(app, workflowDb)
   registerBlogRoutes(app, workflowDb)
@@ -1402,15 +1170,22 @@ log.info({ port }, 'LifeKeel API started')
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     log.info({ signal }, 'Shutting down')
-    // Flush in-memory ML buffers and close all connections to prevent data loss on deploys
+    // Stop accepting requests and let the ones in flight finish first. They
+    // still need the database, the queue and Redis. Bounded, so one stuck
+    // request cannot use up Cloud Run's 10 seconds and cost us the flush below.
+    await Promise.race([
+      app.close().catch((err) => log.error({ err }, 'HTTP close failed during shutdown')),
+      new Promise((resolve) => setTimeout(resolve, 5_000)),
+    ])
+    // Then flush in-memory ML buffers, which write to the database, and only
+    // after that close the connections.
     await Promise.allSettled([
       noveltyTracker?.flushAll(),
       featureHashScorer?.flushAll(),
       queueManager.shutdown(),
-      closeDb(),
+      engine.shutdown(),
     ])
-    await engine.shutdown()
-    await app.close()
+    await Promise.allSettled([closeDb(), rateLimitRedis?.quit()])
     process.exit(0)
   })
 }

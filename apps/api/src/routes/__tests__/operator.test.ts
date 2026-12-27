@@ -82,6 +82,15 @@ async function confirmedPost(
   return app.inject({ method: 'POST', url, payload })
 }
 
+/** Live credentials a user row can hold beyond the password. */
+const USER_SECRETS = {
+  password_reset_token_hash: 'x',
+  email_verification_token_hash: 'x',
+  mfa_secret: 'x',
+  mfa_pending_secret: 'x',
+  mfa_recovery_hashes: ['x'],
+}
+
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create()
   client = new MongoClient(mongod.getUri())
@@ -310,6 +319,74 @@ describe('/operator control plane', () => {
       'operator.tenant.reactivate',
       'operator.tenant.suspend',
     ])
+    await app.close()
+  })
+
+  it('never brings a deleted household or closed account back to life', async () => {
+    await db
+      .collection('platform_operators')
+      .insertOne({ user_id: 'operator-1', status: 'active', roles: ['platform_admin'] })
+    const app = await buildApp()
+    const post = (url: string) =>
+      app.inject({ method: 'POST', url, payload: { reason: 'Abuse investigation' } })
+
+    for (const status of ['deleting', 'deleted']) {
+      await db.collection('tenants').updateOne({ tenant_id: 'family-1' }, { $set: { status } })
+      await db.collection('operator_dual_approvals').deleteMany({})
+      const res = await confirmedPost(app, '/operator/tenants/family-1/suspend', {
+        reason: `Abuse investigation ${status}`,
+      })
+      expect(res.statusCode).toBe(404)
+      expect((await post('/operator/tenants/family-1/reactivate')).statusCode).toBe(404)
+      expect(await db.collection('tenants').findOne({ tenant_id: 'family-1' })).toMatchObject({
+        status,
+      })
+    }
+
+    for (const status of ['erased', 'removed']) {
+      await db.collection('users').updateOne({ id: 'user-2' }, { $set: { status } })
+      expect((await post('/operator/users/user-2/suspend')).statusCode).toBe(404)
+      expect((await post('/operator/users/user-2/reactivate')).statusCode).toBe(404)
+      expect((await post('/operator/users/user-2/password-reset')).statusCode).toBe(409)
+      expect(await db.collection('users').findOne({ id: 'user-2' })).toMatchObject({ status })
+    }
+    await app.close()
+  })
+
+  it('can suspend a household already suspended for unpaid bills, so paying does not lift it', async () => {
+    await db
+      .collection('platform_operators')
+      .insertOne({ user_id: 'operator-1', status: 'active', roles: ['platform_admin'] })
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: 'family-1' }, { $set: { status: 'suspended' } })
+    const app = await buildApp()
+    const res = await confirmedPost(app, '/operator/tenants/family-1/suspend', {
+      reason: 'Abuse investigation',
+    })
+    expect(res.statusCode).toBe(200)
+    const tenant = await db.collection('tenants').findOne({ tenant_id: 'family-1' })
+    expect(tenant?.['suspended_at']).toBeInstanceOf(Date)
+    await app.close()
+  })
+
+  it("stops alerts to a suspended user's devices", async () => {
+    await db
+      .collection('platform_operators')
+      .insertOne({ user_id: 'operator-1', status: 'active', roles: ['platform_admin'] })
+    await db.collection('mobile_push_tokens').insertMany([
+      { tenant_id: 'family-1', user_id: 'user-2', token: 'a' },
+      { tenant_id: 'family-1', user_id: 'user-3', token: 'b' },
+    ])
+    const app = await buildApp()
+    const res = await app.inject({
+      method: 'POST',
+      url: '/operator/users/user-2/suspend',
+      payload: { reason: 'Account compromised' },
+    })
+    expect(res.statusCode).toBe(200)
+    const left = await db.collection('mobile_push_tokens').find({}).toArray()
+    expect(left.map((d) => d['token'])).toEqual(['b'])
     await app.close()
   })
 
@@ -1597,6 +1674,7 @@ describe('security monitoring', () => {
     await db
       .collection('platform_operators')
       .insertOne({ user_id: 'operator-1', status: 'active', roles: ['support'] })
+    await db.collection('users').updateOne({ id: 'user-2' }, { $set: USER_SECRETS })
     const app = await buildApp()
     const res = await app.inject({
       method: 'POST',
@@ -1609,6 +1687,7 @@ describe('security monitoring', () => {
     expect(body.user.email).toBe('family@example.com')
     expect(body.user.password_hash).toBeUndefined()
     expect(body.user.salt).toBeUndefined()
+    for (const field of Object.keys(USER_SECRETS)) expect(body.user).not.toHaveProperty(field)
     expect(body.tenant.tenant_id).toBe('family-1')
     expect(body.members).toHaveLength(1)
     const audit = await db
@@ -1631,6 +1710,7 @@ describe('security monitoring', () => {
       stage: 'new',
       created_at: new Date(),
     })
+    await db.collection('users').updateOne({ id: 'user-2' }, { $set: USER_SECRETS })
     const app = await buildApp()
 
     const res = await confirmedPost(app, '/operator/users/user-2/erase', {
@@ -1642,6 +1722,7 @@ describe('security monitoring', () => {
     expect(user?.['email']).toBe('erased-user-2@erased.invalid')
     expect(user?.['name']).toBe('Erased user')
     expect(user?.['password_hash']).toBeUndefined()
+    for (const field of Object.keys(USER_SECRETS)) expect(user).not.toHaveProperty(field)
     expect(user?.['sessions_revoked_at']).toBeInstanceOf(Date)
     // Operator privileges die with the account.
     expect(await db.collection('platform_operators').findOne({ user_id: 'user-2' })).toBeNull()

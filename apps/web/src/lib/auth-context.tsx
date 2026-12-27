@@ -80,7 +80,7 @@ interface AuthContextValue {
    *  login page passes it explicitly rather than relying on the ref. */
   verifyMfaCode: (code: string, mfaTokenOverride?: string) => Promise<void>
   /** PRD-123: accept a per-member invite — verifies the token, lands signed in. */
-  acceptFamilyInvite: (token: string, password: string) => Promise<void>
+  acceptFamilyInvite: (token: string, password: string) => Promise<{ mfaRequired?: boolean }>
   updateEmail: (email: string) => Promise<User>
   updateProfile: (patch: { name?: string; email?: string }) => Promise<User>
   signInWithProvider: (provider: 'google') => Promise<void>
@@ -501,7 +501,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // first sign-in — the accept route returns a session token, so this mirrors
   // signIn's persist path rather than routing the invitee back through login.
   const acceptFamilyInvite = async (token: string, password: string) => {
-    const { token: sessionToken, user: apiUser } = await apiAcceptFamilyInvite(token, password)
+    const accepted = await apiAcceptFamilyInvite(token, password)
+    if (accepted.mfaToken !== undefined) {
+      // Same hand-over as the Google callback: /login?mfa=1 asks for the code.
+      sessionStorage.setItem('lifekeel_mfa_pending', accepted.mfaToken)
+      return { mfaRequired: true }
+    }
+    const { token: sessionToken, user: apiUser } = accepted
     storeSessionToken(sessionToken)
     const u: User = {
       id: apiUser.id,
@@ -520,6 +526,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       )
     }
     persist(u, f)
+    return {}
   }
 
   // Google sign-in: redirect to the API's OAuth flow with app=family so the

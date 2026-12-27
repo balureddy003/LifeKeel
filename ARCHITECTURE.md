@@ -446,7 +446,7 @@ flowchart LR
 - **Actions and delivery:** action preview/executor, delivery router, local/cloud
   move judge, reminders, push, signed links, receipts.
 - **Commercial and growth:** billing, readiness quiz, leads, referrals, share,
-  blog, case studies, lifecycle and marketing routes.
+  blog, lifecycle and marketing routes.
 - **Operations:** operator console, tenant health, runbooks, audit log, metrics,
   evaluation and queue controls.
 

@@ -97,6 +97,7 @@ beforeAll(async () => {
     ;(request as never as Record<string, unknown>)['authContext'] = {
       tenant_id: tenant,
       user_id: 'user-1',
+      roles: [(request.headers['x-test-role'] as string) ?? 'admin'],
     }
   })
   await registerInsightRoutes(app, {} as never, undefined, db, undefined, router)
@@ -262,6 +263,50 @@ describe('POST /a/:token (executes the decision)', () => {
     )
   })
 
+  // What a browser actually sends when the button on the confirmation page is
+  // pressed: an empty urlencoded form, with the API's own origin.
+  it.each(['approve', 'dismiss'] as const)(
+    'the %s button works as a real form post',
+    async (action) => {
+      await db.collection('insights').insertOne(insightDoc({ state: 'sent' }))
+      const token = router.signActionToken('insight-link-1', TENANT, action)
+
+      const page = await app.inject({ method: 'GET', url: `/a/${token}` })
+      expect(page.body).toContain('<form method="POST"')
+      // no-referrer (Helmet's default) turns the form's Origin header into "null".
+      expect(page.headers['referrer-policy']).toBe('same-origin')
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/a/${token}`,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: 'http://localhost:3001',
+        },
+        payload: '',
+      })
+      expect(res.statusCode).toBe(200)
+      expect((await db.collection('insights').findOne({ id: 'insight-link-1' }))?.['state']).toBe(
+        action === 'approve' ? 'completed' : 'dismissed',
+      )
+    },
+  )
+
+  it('refuses approve from a session whose role may not approve', async () => {
+    await db.collection('insights').insertOne(insightDoc())
+    const token = router.signActionToken('insight-link-1', TENANT, 'approve')
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/a/${token}`,
+      headers: { 'x-test-role': 'viewer' },
+    })
+    expect(res.statusCode).toBe(403)
+    expect((await db.collection('insights').findOne({ id: 'insight-link-1' }))?.['state']).toBe(
+      'identified',
+    )
+  })
+
   it('dismiss still works unauthenticated — documented bearer exception', async () => {
     await db.collection('insights').insertOne(insightDoc())
     const token = router.signActionToken('insight-link-1', TENANT, 'dismiss')
@@ -310,7 +355,7 @@ describe('POST /a/:token (executes the decision)', () => {
 
     const res = await app.inject({ method: 'POST', url: `/a/${token}` })
     expect(res.statusCode).toBe(404)
-    expect(res.body).toContain('identified state')
+    expect(res.body).toContain('already actioned')
   })
 })
 

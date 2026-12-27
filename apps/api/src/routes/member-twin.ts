@@ -49,6 +49,7 @@ import type { Db } from 'mongodb'
 import { getTenantCollection } from '@lifekeel/platform'
 import type { FamilyGroupDoc, FamilyMemberDoc } from './family-group.js'
 import type { FinancialProfile } from './family-financial-profile.js'
+import { insightVisibilityFor } from '../family/insight-visibility.js'
 import { isFamilyAdult, ageFromDob } from '../family/family-permissions.js'
 import { ESTATE_VAULT_CATEGORY } from './documents.js'
 import { computeMemberReadiness } from '../readiness/score.js'
@@ -217,6 +218,7 @@ export async function getMemberTwin(
         tenant_id: tenantId,
         detector_id: { $in: FAMILY_DETECTOR_IDS },
         state: { $in: [...OPEN_INSIGHT_STATES] },
+        ...(await insightVisibilityFor(db, tenantId, viewerUserId)),
         $or: [
           { 'feature_snapshot.member_id': memberId },
           { 'feature_snapshot.soonest_renewal_member_id': memberId },

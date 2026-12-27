@@ -100,11 +100,37 @@ describe('POST /push/subscribe', () => {
       payload: { ...VALID, tenant_id: 'someone-else' },
     })
     expect(res.statusCode).toBe(200)
-    expect(router.savePushSubscription).toHaveBeenCalledWith(TENANT, {
+    expect(router.savePushSubscription).toHaveBeenCalledWith(TENANT, 'user-1', {
       endpoint: VALID.endpoint,
       keys: { p256dh: VALID.keys.p256dh, auth: VALID.keys.auth },
     })
     expect(router.enableWebPush).toHaveBeenCalledWith(TENANT)
+  })
+})
+
+describe('a device re-registering on launch', () => {
+  it('records the owner and leaves the channel preferences alone', async () => {
+    const router = makeRouter()
+    const app = await buildApp(router)
+    const web = await app.inject({
+      method: 'POST',
+      url: '/push/subscribe',
+      payload: {
+        endpoint: 'https://push.example.com/sub/abc',
+        keys: { p256dh: 'k1', auth: 'k2' },
+        refresh: true,
+      },
+    })
+    const mobile = await app.inject({
+      method: 'POST',
+      url: '/push/mobile/subscribe',
+      payload: { token: 'a-valid-device-token-12345', refresh: true },
+    })
+    expect([web.statusCode, mobile.statusCode]).toEqual([200, 200])
+    expect(router.savePushSubscription).toHaveBeenCalledOnce()
+    expect(router.saveMobilePushToken).toHaveBeenCalledOnce()
+    expect(router.enableWebPush).not.toHaveBeenCalled()
+    expect(router.enableMobilePush).not.toHaveBeenCalled()
   })
 })
 
@@ -149,7 +175,7 @@ describe('POST /push/mobile/subscribe', () => {
       payload: { token, tenant_id: 'someone-else' },
     })
     expect(res.statusCode).toBe(200)
-    expect(router.saveMobilePushToken).toHaveBeenCalledWith(TENANT, token, undefined)
+    expect(router.saveMobilePushToken).toHaveBeenCalledWith(TENANT, 'user-1', token, undefined)
     expect(router.enableMobilePush).toHaveBeenCalledWith(TENANT)
   })
 
@@ -168,7 +194,7 @@ describe('POST /push/mobile/subscribe', () => {
         url: '/push/mobile/subscribe',
         payload: { token, platform },
       })
-      expect(router.saveMobilePushToken).toHaveBeenCalledWith(TENANT, token, expected)
+      expect(router.saveMobilePushToken).toHaveBeenCalledWith(TENANT, 'user-1', token, expected)
     }
   })
 })

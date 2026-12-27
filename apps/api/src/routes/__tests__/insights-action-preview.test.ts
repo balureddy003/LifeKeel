@@ -19,7 +19,8 @@ vi.mock('../../db.js', () => ({
 }))
 
 function makeTenantSettingsCol(dryRunMode: boolean | null) {
-  const doc = dryRunMode === null ? null : { tenant_id: TENANT, automation: { dry_run_mode: dryRunMode } }
+  const doc =
+    dryRunMode === null ? null : { tenant_id: TENANT, automation: { dry_run_mode: dryRunMode } }
   return { findOne: vi.fn(async () => doc) }
 }
 
@@ -61,10 +62,7 @@ const INSIGHT = {
   detector_id: 'family_protection_gap',
   hypothesis: 'h',
   reasoning: 'r',
-  actions: [
-    'Send an email reminder',
-    'Review your current life insurance policy terms',
-  ],
+  actions: ['Send an email reminder', 'Review your current life insurance policy terms'],
   state: 'identified',
 }
 

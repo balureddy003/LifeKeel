@@ -602,13 +602,7 @@ export function registerFamilyBriefRoutes(app: FastifyInstance, db: Db) {
       created_by: user_id,
     })) as { deletedCount?: number }
     if (!res.deletedCount) return reply.code(404).send({ error: 'Brief not found' })
-    await getAuditLogger()?.fromRequest(
-      req,
-      'brief.share_revoked',
-      'household_briefs',
-      req.params.id,
-      {},
-    )
+    await getAuditLogger()?.fromRequest(req, 'brief.deleted', 'household_briefs', req.params.id, {})
     return { ok: true }
   })
 

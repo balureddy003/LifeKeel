@@ -2610,10 +2610,14 @@ export async function fetchFamilyInvite(token: string): Promise<FamilyInviteInfo
 export async function acceptFamilyInvite(
   token: string,
   password: string,
-): Promise<{
-  token: string
-  user: { id: string; email: string; name: string; email_verified?: boolean }
-}> {
+): Promise<
+  | { mfaToken: string }
+  | {
+      mfaToken?: undefined
+      token: string
+      user: { id: string; email: string; name: string; email_verified?: boolean }
+    }
+> {
   const base = getApiBase()
   const res = await credFetch(`${base}/family/invite/accept`, {
     method: 'POST',
@@ -2622,6 +2626,7 @@ export async function acceptFamilyInvite(
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(data.error || "Couldn't accept the invite. Please try again.")
+  if (data.mfa_required) return { mfaToken: String(data.mfa_token) }
   return { token: data.token, user: data.user }
 }
 

@@ -1,6 +1,6 @@
 /**
  * Blog Routes
- * 
+ *
  * Manages blog posts for the marketing landing page.
  * Supports CRUD operations for blog posts with markdown content.
  *
@@ -18,6 +18,7 @@
 import type { FastifyInstance } from 'fastify'
 import type { Db } from 'mongodb'
 import { z } from 'zod'
+import { adminKeyPresented } from '../security/secrets.js'
 
 const BlogPostSchema = z.object({
   title: z.string().min(1),
@@ -39,11 +40,6 @@ type BlogPost = z.infer<typeof BlogPostSchema> & {
   created_at: Date
   updated_at: Date
   published_at?: Date | undefined
-}
-
-function adminAuthorized(headers: Record<string, unknown>): boolean {
-  const expected = process.env['LIFEKEEL_ADMIN_KEY']
-  return Boolean(expected && headers['x-lifekeel-admin-key'] === expected)
 }
 
 export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
@@ -87,23 +83,26 @@ export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
    * GET /blog/posts/category/:category
    * Returns blog posts by category (public)
    */
-  app.get<{ Params: { category: string } }>('/blog/posts/category/:category', async (req, _reply) => {
-    const { category } = req.params
-    const posts = await collection
-      .find({ published: true, category })
-      .sort({ published_at: -1 })
-      .project({ content: 0 })
-      .toArray()
+  app.get<{ Params: { category: string } }>(
+    '/blog/posts/category/:category',
+    async (req, _reply) => {
+      const { category } = req.params
+      const posts = await collection
+        .find({ published: true, category })
+        .sort({ published_at: -1 })
+        .project({ content: 0 })
+        .toArray()
 
-    return { posts }
-  })
+      return { posts }
+    },
+  )
 
   /**
    * POST /blog/posts
    * Creates a new blog post (admin only)
    */
   app.post('/blog/posts', async (req, reply) => {
-    if (!adminAuthorized(req.headers)) {
+    if (!adminKeyPresented(req.headers)) {
       return reply.status(403).send({ error: 'Admin key required' })
     }
 
@@ -139,7 +138,7 @@ export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
    * Updates a blog post (admin only)
    */
   app.put<{ Params: { id: string } }>('/blog/posts/:id', async (req, reply) => {
-    if (!adminAuthorized(req.headers)) {
+    if (!adminKeyPresented(req.headers)) {
       return reply.status(403).send({ error: 'Admin key required' })
     }
 
@@ -162,10 +161,7 @@ export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
       updateData.published_at = data.published ? now : undefined
     }
 
-    const result = await collection.updateOne(
-      { id },
-      { $set: updateData }
-    )
+    const result = await collection.updateOne({ id }, { $set: updateData })
 
     if (result.matchedCount === 0) {
       return reply.status(404).send({ error: 'Post not found' })
@@ -180,7 +176,7 @@ export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
    * Deletes a blog post (admin only)
    */
   app.delete<{ Params: { id: string } }>('/blog/posts/:id', async (req, reply) => {
-    if (!adminAuthorized(req.headers)) {
+    if (!adminKeyPresented(req.headers)) {
       return reply.status(403).send({ error: 'Admin key required' })
     }
 
@@ -199,7 +195,7 @@ export function registerBlogRoutes(app: FastifyInstance, db: Db): void {
    * Returns all blog posts including unpublished (admin only)
    */
   app.get('/admin/blog/posts', async (req, reply) => {
-    if (!adminAuthorized(req.headers)) {
+    if (!adminKeyPresented(req.headers)) {
       return reply.status(403).send({ error: 'Admin key required' })
     }
 

@@ -324,7 +324,7 @@ export function registerConnectorCredentialRoutes(
     }
   }>('/connectors/:id/credentials', async (req, reply) => {
     const tenantId = req.authContext.tenant_id
-    const { auth_type, token_expires_at, ...rest } = req.body
+    const { auth_type, token_expires_at, ...rest } = req.body ?? {}
 
     if (!FAMILY_CONNECTOR_ALLOWLIST.has(req.params.id)) {
       return reply
@@ -412,9 +412,17 @@ export function registerConnectorCredentialRoutes(
       if (connector && connector.resources && connector.resources.length > 0) {
         const testResult = await syncEngine.testConnection(connector, tenantId)
         if (!testResult.success) {
-          // Clean up the just-saved invalid credentials so the connector isn't
-          // left in a broken state.
-          await executor.deleteCredentials(tenantId, req.params.id)
+          // Don't leave the refused ones behind: put back what was working
+          // before, or nothing when this was the first attempt.
+          if (existing) {
+            await db
+              .collection('connector_credentials')
+              .replaceOne({ tenant_id: tenantId, connector_id: req.params.id }, existing, {
+                upsert: true,
+              })
+          } else {
+            await executor.deleteCredentials(tenantId, req.params.id)
+          }
           return reply.status(422).send({
             error: 'Invalid credentials — the provider rejected the API key.',
             detail: testResult.message,

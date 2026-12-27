@@ -17,14 +17,15 @@ let fetchDelayMs = 0
 vi.mock('../email/imap-client.js', () => ({
   fetchRecentEmails: vi.fn(async (creds: { username: string }) => {
     scannedUsers.push(creds.username)
-    if (fetchDelayMs) await new Promise(r => setTimeout(r, fetchDelayMs))
+    if (fetchDelayMs) await new Promise((r) => setTimeout(r, fetchDelayMs))
     return { emails: [], highestUid: 0 }
   }),
 }))
 
 const { queueManager } = await import('../queue/QueueManager.js')
 const { getMongoClient } = await import('../db.js')
-const { enqueueConnectedInboxScans, runQueuedInboxScan, EMAIL_SCAN_QUEUE } = await import('../jobs/email-scan.js')
+const { enqueueConnectedInboxScans, runQueuedInboxScan, EMAIL_SCAN_QUEUE } =
+  await import('../jobs/email-scan.js')
 const { ensureCronLockIndex } = await import('../jobs/cron-lock.js')
 
 const inCi = process.env['CI'] === 'true'
@@ -38,7 +39,9 @@ try {
   if (!queueManager.isAvailable()) throw new Error('Redis not reachable')
   const client = await Promise.race([
     getMongoClient(),
-    new Promise<never>((_, rej) => setTimeout(() => rej(new Error('MongoDB not reachable within 5s')), 5000)),
+    new Promise<never>((_, rej) =>
+      setTimeout(() => rej(new Error('MongoDB not reachable within 5s')), 5000),
+    ),
   ])
   db = client.db(dbName)
   await db.command({ ping: 1 })
@@ -49,27 +52,36 @@ try {
 
 const tenants = ['t-a', 't-b', 't-c']
 const credential = (tenant: string) => ({
-  tenant_id: tenant, connector_id: 'email', auth_type: 'imap', username: `${tenant}@example.com`,
-  password: 'plaintext-in-test', extra: { host: 'imap.example.com', port: 993, use_tls: true },
+  tenant_id: tenant,
+  connector_id: 'email',
+  auth_type: 'imap',
+  username: `${tenant}@example.com`,
+  password: 'plaintext-in-test',
+  extra: { host: 'imap.example.com', port: 993, use_tls: true },
 })
 
 async function waitFor(cond: () => boolean, ms = 10_000): Promise<void> {
   const until = Date.now() + ms
   while (!cond()) {
     if (Date.now() > until) throw new Error('timed out waiting for condition')
-    await new Promise(r => setTimeout(r, 50))
+    await new Promise((r) => setTimeout(r, 50))
   }
 }
 
 describe.skipIf(!available && !inCi)('email scan fan-out (real Redis + MongoDB)', () => {
   beforeAll(async () => {
-    if (!available) throw new Error(`Infrastructure required in CI but unavailable: ${unavailableReason}`)
+    if (!available)
+      throw new Error(`Infrastructure required in CI but unavailable: ${unavailableReason}`)
     // Production creates this unique index at startup (server.ts); the lock's mutual exclusion depends on it.
     await ensureCronLockIndex(db!)
-    await db!.collection('tenants').insertMany(tenants.map(t => ({ tenant_id: t, plan: 'starter' })))
+    await db!
+      .collection('tenants')
+      .insertMany(tenants.map((t) => ({ tenant_id: t, plan: 'starter' })))
     await db!.collection('connector_credentials').insertMany(tenants.map(credential))
     // Same wiring as server.ts: one subscription, handler scoped to this test database.
-    queueManager.subscribe(EMAIL_SCAN_QUEUE, payload => runQueuedInboxScan(db!, payload), { concurrency: 2 })
+    queueManager.subscribe(EMAIL_SCAN_QUEUE, (payload) => runQueuedInboxScan(db!, payload), {
+      concurrency: 2,
+    })
   })
 
   afterAll(async () => {
@@ -83,11 +95,11 @@ describe.skipIf(!available && !inCi)('email scan fan-out (real Redis + MongoDB)'
     expect(enqueued).toBe(3)
 
     await waitFor(() => scannedUsers.length >= 3)
-    await new Promise(r => setTimeout(r, 300)) // a duplicate delivery would show up here
-    expect([...scannedUsers].sort()).toEqual(tenants.map(t => `${t}@example.com`))
+    await new Promise((r) => setTimeout(r, 300)) // a duplicate delivery would show up here
+    expect([...scannedUsers].sort()).toEqual(tenants.map((t) => `${t}@example.com`))
 
     const docs = await db!.collection('connector_credentials').find({}).toArray()
-    expect(docs.every(d => d['scan_enqueued_at'] instanceof Date)).toBe(true)
+    expect(docs.every((d) => d['scan_enqueued_at'] instanceof Date)).toBe(true)
   })
 
   it('does not enqueue a mailbox again inside the 14-minute window', async () => {
@@ -95,7 +107,9 @@ describe.skipIf(!available && !inCi)('email scan fan-out (real Redis + MongoDB)'
     // ...and does once the window has passed.
     const later = new Date(Date.now() + 15 * 60_000)
     scannedUsers.length = 0
-    expect(await enqueueConnectedInboxScans(db!, (q, p) => queueManager.publish(q, p), later)).toBe(3)
+    expect(await enqueueConnectedInboxScans(db!, (q, p) => queueManager.publish(q, p), later)).toBe(
+      3,
+    )
     await waitFor(() => scannedUsers.length >= 3)
   })
 
@@ -109,11 +123,15 @@ describe.skipIf(!available && !inCi)('email scan fan-out (real Redis + MongoDB)'
         queueManager.publish(EMAIL_SCAN_QUEUE, { tenant_id: 't-a' }),
       ])
       await waitFor(() => scannedUsers.length >= 1)
-      await new Promise(r => setTimeout(r, 1200)) // let the duplicate finish being skipped
+      await new Promise((r) => setTimeout(r, 1200)) // let the duplicate finish being skipped
       expect(scannedUsers).toEqual(['t-a@example.com']) // scanned once, not twice
       // The lock is released afterwards: a later job for the same tenant runs.
+      fetchDelayMs = 0
       await queueManager.publish(EMAIL_SCAN_QUEUE, { tenant_id: 't-a' })
       await waitFor(() => scannedUsers.length >= 2)
+      // Let it finish: a job cut off by the shutdown stays in Redis, and the
+      // next run against the same Redis recovers it as an extra scan.
+      await new Promise((r) => setTimeout(r, 300))
     } finally {
       fetchDelayMs = 0
     }

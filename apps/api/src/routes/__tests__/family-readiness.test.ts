@@ -44,13 +44,20 @@ const VALID_PROFILE = {
     expected_annual_growth_pct: 5,
   },
   education_funds: [
-    { child_name: 'A', child_age: 10, current_savings_minor: 500_000, target_savings_minor: 500_000, years_remaining: 8 },
+    {
+      child_name: 'A',
+      child_age: 10,
+      current_savings_minor: 500_000,
+      target_savings_minor: 500_000,
+      years_remaining: 8,
+    },
   ],
   policies: [{ type: 'health', provider: 'X', coverage_amount_minor: 0, monthly_premium_minor: 0 }],
 }
 
 function matchFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([k, v]) => {
+    if (k === '$nor') return !(v as Record<string, unknown>[]).some((c) => matchFilter(doc, c))
     if (v && typeof v === 'object' && '$in' in (v as Record<string, unknown>))
       return ((v as { $in: unknown[] }).$in as unknown[]).includes(doc[k])
     return doc[k] === v
@@ -59,7 +66,8 @@ function matchFilter(doc: Record<string, unknown>, filter: Record<string, unknow
 
 function col(store: Record<string, unknown>[]) {
   return {
-    findOne: async (filter: Record<string, unknown> = {}) => store.find((d) => matchFilter(d, filter)) ?? null,
+    findOne: async (filter: Record<string, unknown> = {}) =>
+      store.find((d) => matchFilter(d, filter)) ?? null,
     find: (filter: Record<string, unknown> = {}, _opts?: unknown) => ({
       toArray: async () => store.filter((d) => matchFilter(d, filter)),
     }),
@@ -70,7 +78,8 @@ function col(store: Record<string, unknown>[]) {
 function makeDb() {
   return {
     collection: (name: string) => {
-      if (name === 'family_financial_profile') return col(profileDoc ? [{ ...profileDoc, tenant_id: TENANT }] : [])
+      if (name === 'family_financial_profile')
+        return col(profileDoc ? [{ ...profileDoc, tenant_id: TENANT }] : [])
       if (name === 'documents') return col(vaultDocs.map((d) => ({ ...d, tenant_id: TENANT })))
       if (name === 'family_groups') return col([{ tenant_id: TENANT, members: familyMembers }])
       if (name === 'insights') return col(insights.map((d) => ({ tenant_id: TENANT, ...d })))
@@ -151,9 +160,30 @@ describe('GET /family/readiness', () => {
   it('attaches open family insights to their explaining component only', async () => {
     profileDoc = { ...VALID_PROFILE, insights_evaluated_at: new Date() }
     insights = [
-      { id: 'i1', detector_id: 'family_emergency_fund_adequacy', rule_id: 'emergency_fund_below_3_months', hypothesis: 'x', confidence: 0.8, state: 'identified' },
-      { id: 'i2', detector_id: 'family_protection_gap', rule_id: 'no_income_protection', hypothesis: 'y', confidence: 0.7, state: 'dismissed' },
-      { id: 'i3', detector_id: 'unrelated_detector', rule_id: 'r', hypothesis: 'z', confidence: 0.5, state: 'identified' },
+      {
+        id: 'i1',
+        detector_id: 'family_emergency_fund_adequacy',
+        rule_id: 'emergency_fund_below_3_months',
+        hypothesis: 'x',
+        confidence: 0.8,
+        state: 'identified',
+      },
+      {
+        id: 'i2',
+        detector_id: 'family_protection_gap',
+        rule_id: 'no_income_protection',
+        hypothesis: 'y',
+        confidence: 0.7,
+        state: 'dismissed',
+      },
+      {
+        id: 'i3',
+        detector_id: 'unrelated_detector',
+        rule_id: 'r',
+        hypothesis: 'z',
+        confidence: 0.5,
+        state: 'identified',
+      },
     ]
     const app = await buildApp(ADULT_ID)
     const res = await app.inject({ method: 'GET', url: '/family/readiness' })

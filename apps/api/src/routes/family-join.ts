@@ -55,6 +55,8 @@ import { generateInviteCode, type FamilyGroupDoc, type FamilyMemberDoc } from '.
 import type { AuthService } from '@lifekeel/platform'
 import { setSessionCookie } from '../auth/session-cookie.js'
 import { bindBriefSharesToMember } from '../briefs/briefs.js'
+import { isDuplicateKey } from '../auth/household.js'
+import { displayNameError } from '../validation/display-name.js'
 
 const log = createLogger({ service: 'family-join', version: '0.0.0' })
 
@@ -156,7 +158,7 @@ export function registerFamilyJoinRoutes(
     const family = await groupsFor(tenantId).findOne({})
     if (!family) return null
     const caller = family.members.find((m) => memberMatchesUser(m, userId))
-    if (caller?.role !== 'organizer') return null
+    if (caller?.role !== 'organizer' || caller.status !== 'active') return null
     return family
   }
 
@@ -170,11 +172,15 @@ export function registerFamilyJoinRoutes(
     { config: { rateLimit: { max: 10, timeWindow: '1 minute' }, turnstile: 'family_join' } },
     async (req, reply) => {
       const { invite_code, name, email, password } = req.body ?? {}
-      if (!invite_code?.trim()) return reply.status(400).send({ error: 'Invite code required' })
-      if (!name?.trim()) return reply.status(400).send({ error: 'Name required' })
-      if (!email || !EMAIL_FORMAT_RE.test(email.trim()))
+      if (typeof invite_code !== 'string' || !invite_code.trim())
+        return reply.status(400).send({ error: 'Invite code required' })
+      // The organizer reads this name in the request, so it gets the same
+      // check as every other name people choose.
+      const nameError = displayNameError(name)
+      if (nameError || typeof name !== 'string') return reply.status(400).send({ error: nameError })
+      if (typeof email !== 'string' || !EMAIL_FORMAT_RE.test(email.trim()))
         return reply.status(400).send({ error: 'Valid email required' })
-      if (!password || password.length < 8)
+      if (typeof password !== 'string' || password.length < 8 || password.length > 1024)
         return reply.status(400).send({ error: 'Password must be at least 8 characters' })
 
       const normalizedEmail = email.trim().toLowerCase()
@@ -307,6 +313,28 @@ export function registerFamilyJoinRoutes(
           .send({ error: 'This email was registered elsewhere since the request was made' })
       }
 
+      // PRD-123: if the organizer already had this person on the roster as a
+      // pending member (matched by the request's email), activate THAT entry
+      // rather than appending a second row for the same human — `id` stays
+      // the stable identity member twins/insights already reference and the
+      // new user is linked via `user_id`.
+      const waiting = family.members.filter((m) => m.status === 'pending')
+      const pendingMatch =
+        waiting.find((m) => m.email?.trim().toLowerCase() === request.email) ??
+        // Name match on a member with no email yet — the organizer added them by
+        // name, the joiner supplies the email. The joiner typed that name, so it
+        // never claims an organizer's or a child's entry.
+        waiting.find(
+          (m) =>
+            !m.email &&
+            m.role !== 'organizer' &&
+            !isMinorMember(m) &&
+            m.name.trim().toLowerCase() === request.name.trim().toLowerCase(),
+        )
+      // Checked before the account exists (R08), as the invite route does.
+      if (pendingMatch && isMinorMember(pendingMatch))
+        return reply.status(400).send({ error: 'Members under 18 cannot have their own sign-in' })
+
       const verification = emailVerificationEnabled() ? issueEmailVerification() : null
       const newUser: User = {
         id: randomUUID(),
@@ -339,22 +367,13 @@ export function registerFamilyJoinRoutes(
         password_reset_expires: undefined,
         updated_at: undefined,
       }
-      await users.insertOne(newUser)
+      try {
+        await users.insertOne(newUser)
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err
+        return reply.status(409).send({ error: 'This email already has an account' })
+      }
 
-      // PRD-123: if the organizer already had this person on the roster as a
-      // pending member (matched by the request's email), activate THAT entry
-      // rather than appending a second row for the same human — `id` stays
-      // the stable identity member twins/insights already reference and the
-      // new user is linked via `user_id`. A member added by name without an
-      // email is also a candidate — the join request supplies the email.
-      const pendingMatch = family.members.find(
-        (m) =>
-          m.status === 'pending' &&
-          (m.email === request.email ||
-            // Name match on a member with no email yet — the organizer added
-            // them by name, the joiner supplies the email for the first time.
-            (!m.email && m.name.toLowerCase() === request.name.toLowerCase())),
-      )
       if (pendingMatch) {
         await groupsFor(tenant_id).updateOne(
           { 'members.id': pendingMatch.id },
@@ -362,6 +381,7 @@ export function registerFamilyJoinRoutes(
             $set: {
               'members.$.status': 'active',
               'members.$.user_id': newUser.id,
+              'members.$.email': request.email,
               'members.$.joined_at': new Date().toISOString(),
               updated_at: new Date(),
             },
@@ -512,7 +532,12 @@ export function registerFamilyJoinRoutes(
       // Email comes from the roster entry when the organizer set it at
       // member-add time; otherwise it's supplied here and persisted so the
       // roster entry carries it forward.
-      const email = (req.body?.email?.trim() || member.email || '').toLowerCase()
+      const typed = req.body?.email
+      const email = (
+        (typeof typed === 'string' && typed.trim()) ||
+        member.email?.trim() ||
+        ''
+      ).toLowerCase()
       if (!email || !EMAIL_FORMAT_RE.test(email))
         return reply.status(400).send({ error: 'A valid email is required to send an invite' })
 
@@ -684,6 +709,8 @@ export function registerFamilyJoinRoutes(
       const users = await getUsersCollection()
       const existingUser = await users.findOne({ email: invite.email })
       let userId: string
+      let roles: string[] = ['viewer']
+      let needsMfa = false
       if (existingUser) {
         if (existingUser.tenant_id !== invite.tenant_id) {
           return reply
@@ -699,14 +726,20 @@ export function registerFamilyJoinRoutes(
         if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
           return reply.status(401).send({ error: 'Incorrect password for the existing account' })
         }
-        userId = existingUser.id as string
+        // Said only after the password proved whose account it is.
+        if (existingUser.status === 'suspended' || existingUser.status === 'erased')
+          return reply.status(403).send({ error: 'User suspended' })
+        userId = existingUser.id
+        needsMfa = existingUser.mfa_enabled === true
         // A member removed earlier and invited back (R03): the organizer's
         // new invite is what restores access.
         if (existingUser.status === 'removed') {
           await users.updateOne(
             { id: userId },
-            { $set: { status: 'active', roles: ['viewer'], updated_at: new Date() } },
+            { $set: { status: 'active', roles, updated_at: new Date() } },
           )
+        } else {
+          roles = existingUser.roles ?? roles
         }
       } else {
         const salt = randomBytes(16).toString('hex')
@@ -734,7 +767,13 @@ export function registerFamilyJoinRoutes(
           password_reset_expires: undefined,
           updated_at: undefined,
         }
-        await users.insertOne(newUser)
+        try {
+          await users.insertOne(newUser)
+        } catch (err) {
+          // Two taps on the button: the other request made the account.
+          if (!isDuplicateKey(err)) throw err
+          return reply.status(409).send({ error: 'This invite is already used. Sign in instead.' })
+        }
         userId = newUser.id
       }
 
@@ -773,9 +812,19 @@ export function registerFamilyJoinRoutes(
         'Family member invite accepted',
       )
 
+      // An account with an authenticator app still needs its code: the invite
+      // proves the mailbox and the password, not the second factor.
+      if (needsMfa && auth) {
+        const mfaToken = await auth.sign(
+          { sub: userId, tenant_id: invite.tenant_id, roles, mfa_pending: true },
+          '5m',
+        )
+        return { accepted: true, mfa_required: true, mfa_token: mfaToken }
+      }
+
       // Sign them straight in — mirrors signup/login's return shape.
       const sessionToken = auth
-        ? await auth.sign({ sub: userId, tenant_id: invite.tenant_id, roles: ['viewer'] })
+        ? await auth.sign({ sub: userId, tenant_id: invite.tenant_id, roles })
         : undefined
       if (sessionToken) setSessionCookie(reply, sessionToken, 7 * 24 * 60 * 60)
       return {

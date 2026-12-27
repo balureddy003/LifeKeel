@@ -71,10 +71,14 @@ function AcceptMemberInvite({ token }: { token: string }) {
     setLoading(true)
     setError(null)
     try {
-      await acceptFamilyInvite(token, password)
+      const { mfaRequired } = await acceptFamilyInvite(token, password)
       haptic('success')
       // An invite that carries a brief shared with them lands on that brief.
       const next = safeNext(new URLSearchParams(window.location.search).get('next'))
+      if (mfaRequired) {
+        router.push(`/login?mfa=1${next ? `&next=${encodeURIComponent(next)}` : ''}`)
+        return
+      }
       router.push(next ?? '/')
     } catch (err) {
       haptic('warning')

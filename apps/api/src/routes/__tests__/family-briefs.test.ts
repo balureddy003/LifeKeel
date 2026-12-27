@@ -492,10 +492,12 @@ describe('brief contract v2', () => {
     })
 
     it('refuses someone who cannot create briefs, and says so in the catalogue', async () => {
+      currentUser = PARTNER
       currentRoles = ['viewer']
       expect((await preview('earning_less', INPUTS)).statusCode).toBe(403)
       const cat = await app.inject({ method: 'GET', url: '/family/brief-catalogue' })
       expect(cat.json().can_create).toBe(false)
+      currentUser = CREATOR
       currentRoles = ['owner']
       const cat2 = await app.inject({ method: 'GET', url: '/family/brief-catalogue' })
       expect(cat2.json().can_create).toBe(true)

@@ -68,9 +68,9 @@ export const EDITOR_AUTH_ROLES = new Set(['owner', 'admin', 'operator', 'analyst
 /**
  * May this user change shared household records (financial profile,
  * policies applied from documents or email) and export the household's
- * data (R04, R05)? Needs a non-viewer role, or the organizer's edit grant on
- * the roster, and, when the user is on the roster, an active adult entry.
- * Viewers without that grant can read but not write.
+ * data (R04, R05)? Needs a non-viewer role, or on the roster the organizer
+ * role or the organizer's edit grant, and, when the user is on the roster, an
+ * active adult entry. Anyone else can read but not write.
  */
 export async function isHouseholdEditor(
   db: Db,
@@ -83,15 +83,33 @@ export async function isHouseholdEditor(
     .findOne({ tenant_id: tenantId })
   const member = family?.members?.find((m) => memberMatchesUser(m, userId))
   if (!roles?.some((role) => EDITOR_AUTH_ROLES.has(role))) {
-    // No editor role on the session. The organizer can still have let this
-    // adult edit (stored on the roster, so it applies at once). An adult
-    // sitting on a session token that predates the grant is covered too.
+    // No editor role on the session: everyone who joined later has 'viewer'.
+    // The roster decides then, so it applies at once: an adult who was made an
+    // organizer, or one the organizer lets edit.
     return (
-      !!member && member.can_edit === true && member.status === 'active' && !isMinorMember(member)
+      !!member &&
+      (member.role === 'organizer' || member.can_edit === true) &&
+      member.status === 'active' &&
+      !isMinorMember(member)
     )
   }
   if (!member) return true
   return member.status === 'active' && !isMinorMember(member)
+}
+
+/**
+ * May this user delete the whole household? Only the person whose session
+ * holds an editor role, which is whoever set it up. An edit grant, or being
+ * made an organizer later, lets someone keep the records, not erase everyone's.
+ */
+export async function mayDeleteHousehold(
+  db: Db,
+  tenantId: string,
+  userId: string,
+  roles: readonly string[] | undefined,
+): Promise<boolean> {
+  if (!roles?.some((role) => EDITOR_AUTH_ROLES.has(role))) return false
+  return isHouseholdEditor(db, tenantId, userId, roles)
 }
 
 /**

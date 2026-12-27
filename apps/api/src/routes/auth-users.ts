@@ -14,9 +14,13 @@ import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from
 import { AuthService, getCurrencyForCountry, getLocaleForCountry } from '@lifekeel/platform'
 import { getDb, getLoginEventsCollection } from '../db.js'
 import { checkInviteCode, consumeInviteCode } from '../invite-codes.js'
-import { PLAN_QUOTAS, createInitialBilling } from '../billing/billing-constants.js'
 import { sendPasswordResetEmail, sendEmailVerificationEmail } from '../auth-email.js'
-import { recordLedgerEntry } from '../billing/credit-ledger.js'
+import {
+  claimHousehold,
+  isDuplicateKey,
+  recordSignupCredits,
+  releaseHousehold,
+} from '../auth/household.js'
 import { getPlatformConfig } from '../operator/platform-config.js'
 import { attributeReferral } from './referrals.js'
 import { setSessionCookie } from '../auth/session-cookie.js'
@@ -60,7 +64,7 @@ export interface User {
   failed_login_attempts: number | undefined
   locked_until: Date | undefined
   external_id: string | undefined
-  external_provider: 'oidc' | 'saml' | undefined
+  external_provider: 'google' | 'github' | undefined
   email_verified: boolean | undefined
   email_verification_token: string | undefined
   email_verification_expires: Date | undefined
@@ -117,8 +121,6 @@ interface SignupBody {
   password: string
   name: string
   workspace: string
-  external_id?: string
-  external_provider?: 'oidc' | 'saml'
   tier_hint?: 'developer' | 'team' | 'business' | 'enterprise'
   invite_code?: string
   country?: string
@@ -216,6 +218,11 @@ function str(value: unknown, max = 512): string | null {
   return typeof value === 'string' && value.length > 0 && value.length <= max ? value : null
 }
 
+/** Emails are stored and looked up in one form: trimmed and lowercase. */
+function emailInput(value: unknown): string | null {
+  return str(value, 320)?.trim().toLowerCase() || null
+}
+
 function passwordMatches(user: Pick<User, 'salt' | 'password_hash'>, password: string): boolean {
   if (!user.salt || !user.password_hash) return false
   const expected = Buffer.from(hashPassword(password, user.salt), 'hex')
@@ -307,21 +314,19 @@ export async function registerAuthUserRoutes(
     { config: { rateLimit: { max: 10, timeWindow: '1 minute' }, turnstile: 'signup' } },
     async (request, reply) => {
       const {
-        email,
         password,
         name,
         workspace,
-        external_id,
-        external_provider,
         tier_hint,
         invite_code,
         country,
         ref,
         attribution,
         last_touch,
-      } = request.body
+      } = request.body ?? ({} as SignupBody)
 
-      if (!str(email, 320) || !EMAIL_FORMAT_RE.test(email.trim()))
+      const email = emailInput(request.body?.email)
+      if (!email || !EMAIL_FORMAT_RE.test(email))
         return reply.status(400).send({ error: 'Valid email required' })
       if (!str(password, 1024) || password.length < 8)
         return reply.status(400).send({ error: 'Password must be at least 8 characters' })
@@ -331,8 +336,14 @@ export async function registerAuthUserRoutes(
         const workspaceError = displayNameError(workspace, 'Workspace name')
         if (workspaceError) return reply.status(400).send({ error: workspaceError })
       }
-      if (external_id !== undefined && !str(external_id, 256))
-        return reply.status(400).send({ error: 'Invalid external_id' })
+      for (const [field, value] of Object.entries({ tier_hint, invite_code, country, ref })) {
+        if (
+          value !== undefined &&
+          value !== null &&
+          !(typeof value === 'string' && value.length <= 256)
+        )
+          return reply.status(400).send({ error: `Invalid ${field}` })
+      }
 
       const db = await getDb()
 
@@ -353,7 +364,7 @@ export async function registerAuthUserRoutes(
       const normalizedInvite = invite_code?.trim() ? invite_code.trim() : undefined
 
       // Check for existing user by email or external ID before consuming the invite code.
-      const existingByEmail = await col.findOne({ email: email.toLowerCase() })
+      const existingByEmail = await col.findOne({ email })
       if (existingByEmail) {
         // A pending (never verified) registration may be re-submitted: the
         // credentials and the registration version are replaced in one
@@ -364,7 +375,7 @@ export async function registerAuthUserRoutes(
           const registration_version = randomUUID()
           const replaced = await col.findOneAndUpdate(
             {
-              email: email.toLowerCase(),
+              email,
               registration_status: 'pending',
               email_verified: false,
             },
@@ -386,12 +397,6 @@ export async function registerAuthUserRoutes(
           }
         }
         return reply.status(409).send({ error: 'Email already registered' })
-      }
-
-      if (external_id && external_provider) {
-        const existingByExternal = await col.findOne({ external_id, external_provider })
-        if (existingByExternal)
-          return reply.status(409).send({ error: 'External ID already registered' })
       }
 
       // Security: the workspace slug is a shared, guessable identifier (e.g.
@@ -431,22 +436,12 @@ export async function registerAuthUserRoutes(
         }
       }
 
-      // Now that the signup is valid, consume the invite code. With email
-      // OTP the code is only validated here and consumed when the emailed
-      // code verifies (§6.9), so an unverified signup can't burn an invite.
-      const invite = otpSignup
-        ? { ok: true as const, grant_credits: inviteCheck.grant_credits, reason: undefined }
-        : await consumeInviteCode(db, invite_code)
-      if (!invite.ok) {
-        return reply.status(400).send({ error: invite.reason ?? 'Invalid invite code' })
-      }
-
       const salt = randomBytes(16).toString('hex')
       const avatar_color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)]!
 
       const user: User = {
         id: randomBytes(8).toString('hex'),
-        email: email.toLowerCase(),
+        email,
         name: name.trim(),
         tenant_id,
         password_hash: hashPassword(password, salt),
@@ -457,8 +452,10 @@ export async function registerAuthUserRoutes(
         status: undefined,
         failed_login_attempts: 0,
         locked_until: undefined,
-        external_id,
-        external_provider,
+        // Only social sign-in links an identity. Accepting one from the request
+        // body let anyone attach a stranger's Google id to their own account.
+        external_id: undefined,
+        external_provider: undefined,
         // With OTP the emailed code is the verification; without it, the
         // optional link flow below.
         email_verified: otpSignup ? false : !EMAIL_VERIFICATION_ENABLED,
@@ -485,11 +482,37 @@ export async function registerAuthUserRoutes(
         user.email_verification_expires = new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 hours
       }
 
+      // Claim the household first, then create its owner (auth/household.ts).
+      const household = await claimHousehold(db, {
+        tenant_id,
+        name: workspace || email.split('@')[0]!,
+        tier_hint,
+        country,
+        invite_code,
+        inviteGrantCredits: inviteCheck.grant_credits,
+        created_by_registration: otpSignup ? user.id : undefined,
+      })
+      if (!household)
+        return reply
+          .status(409)
+          .send({ error: 'That workspace name is already taken. Choose another.' })
+
+      // With email OTP the invite code is only validated here and consumed when
+      // the emailed code verifies (§6.9), so an unverified signup can't burn one.
+      if (!otpSignup) {
+        const invite = await consumeInviteCode(db, invite_code)
+        if (!invite.ok) {
+          await releaseHousehold(db, tenant_id)
+          return reply.status(400).send({ error: invite.reason ?? 'Invalid invite code' })
+        }
+      }
+
       try {
         await col.insertOne(user)
       } catch (err) {
+        await releaseHousehold(db, tenant_id)
         // Two concurrent signups for one address: the unique index decides.
-        if ((err as { code?: number }).code === 11000)
+        if (isDuplicateKey(err))
           return reply.status(409).send({ error: 'Email already registered' })
         throw err
       }
@@ -500,49 +523,15 @@ export async function registerAuthUserRoutes(
         await sendEmailVerificationEmail(user.email, user.name, verificationUrl(verificationToken))
       }
 
-      // Create the tenant record — tenant_id is a slug no live tenant holds
-      // (either free outright or minted with a suffix past a 'deleted'
-      // tombstone, whose slug stays reserved). The tenants.tenant_id unique
-      // index is the last-resort guard against the narrow race of two
-      // concurrent signups claiming the same slug at the same instant.
-      const billing = createInitialBilling({
-        currency: getCurrencyForCountry(country),
-        inviteGrantCredits: invite.grant_credits,
-      })
-      await db.collection('tenants').insertOne({
-        tenant_id,
-        name: workspace || email.split('@')[0],
-        plan: 'free',
-        tier_hint: tier_hint ?? 'business',
-        quotas: PLAN_QUOTAS['free'],
-        billing: {
-          ...billing,
-          invite_code: invite_code?.trim().toUpperCase() ?? null,
-        },
-        country: country?.trim().toUpperCase() || 'GB',
-        locale: getLocaleForCountry(country),
-        status: 'active',
-        // Lets the pending-registration sweep remove a tenant that only an
-        // unverified signup ever created (§6.9).
-        ...(otpSignup ? { created_by_registration: user.id } : {}),
-        created_at: new Date(),
-        updated_at: new Date(),
-      })
-
       // PRD-112: silent no-op on an invalid/missing ref — never fails signup.
       await attributeReferral(db, tenant_id, ref)
 
-      // Record trial grant in the append-only credit ledger
-      if (billing.credits_balance > 0) {
-        await recordLedgerEntry(db, {
-          tenantId: tenant_id,
-          type: 'trial_grant',
-          amount: billing.credits_balance,
-          reference: 'signup',
-          reason: `Trial credits granted at signup${invite.grant_credits ? ' + invite code bonus' : ''}`,
-          actor: 'system',
-        }).catch(() => {})
-      }
+      await recordSignupCredits(
+        db,
+        tenant_id,
+        household.credits,
+        Boolean(inviteCheck.grant_credits),
+      )
 
       // No session until the emailed code verifies (§6.4).
       if (otpSignup) {
@@ -583,15 +572,15 @@ export async function registerAuthUserRoutes(
     '/auth/login',
     { config: { rateLimit: { max: 10, timeWindow: '1 minute' }, turnstile: 'login' } },
     async (request, reply) => {
-      const { rememberMe } = request.body
-      const email = str(request.body.email, 320)
-      const password = str(request.body.password, 1024)
+      const rememberMe = request.body?.rememberMe === true
+      const email = emailInput(request.body?.email)
+      const password = str(request.body?.password, 1024)
 
       if (!email || !password)
         return reply.status(400).send({ error: 'Email and password required' })
 
       const col = await getUsersCollection()
-      const emailKey = email.toLowerCase()
+      const emailKey = email
 
       // Throttle by email+IP, with a much higher per-email ceiling for
       // distributed guessing (R42). Unknown emails go through the same
@@ -604,11 +593,19 @@ export async function registerAuthUserRoutes(
           email: emailKey,
           ip: request.ip,
           success: false,
+          // A refused attempt never tested a password. Counting it let one IP
+          // reach the per-email ceiling alone and lock the owner out everywhere,
+          // and made someone's own lock longer each time they retried.
+          reason: { $ne: 'throttled' },
           created_at: { $gte: since },
         }),
         loginEvents.countDocuments({
           email: emailKey,
           success: false,
+          // A refused attempt never tested a password. Counting it let one IP
+          // reach the per-email ceiling alone and lock the owner out everywhere,
+          // and made someone's own lock longer each time they retried.
+          reason: { $ne: 'throttled' },
           created_at: { $gte: since },
         }),
       ])
@@ -693,6 +690,7 @@ export async function registerAuthUserRoutes(
             tenant_id: user.tenant_id,
             roles: user.roles ?? ['viewer'],
             mfa_pending: true,
+            ...(rememberMe ? { remember_me: true } : {}),
           },
           '5m',
         )
@@ -703,7 +701,7 @@ export async function registerAuthUserRoutes(
       // users took the branch above and never receive an email code.
       if (otpRequiredFor(otpMode, 'login')) {
         return startOtpChallenge(request, reply, user, 'login', {
-          remember_me: rememberMe === true,
+          remember_me: rememberMe,
         })
       }
 
@@ -835,11 +833,11 @@ export async function registerAuthUserRoutes(
 
       // Unauthenticated: the same answer whether or not the address has an
       // account, or is already verified (R42).
-      const email = str(request.body?.email, 320)
+      const email = emailInput(request.body?.email)
       if (!email?.includes('@')) {
         return reply.status(400).send({ error: 'Valid email required' })
       }
-      const user = await col.findOne({ email: email.toLowerCase() })
+      const user = await col.findOne({ email })
       if (user && !user.email_verified && user.status !== 'erased') await issue(user)
       return reply.send({ sent: true })
     },
@@ -848,7 +846,8 @@ export async function registerAuthUserRoutes(
   /** PUT /auth/profile — update user profile */
   app.put<{ Body: UpdateProfileBody }>('/auth/profile', async (request, reply) => {
     const { user_id, tenant_id } = request.authContext
-    const { name, email, avatar_color } = request.body
+    const { name, avatar_color } = request.body ?? {}
+    const email = request.body?.email ? emailInput(request.body.email) : undefined
 
     const col = await getUsersCollection()
     const user = await col.findOne({ id: user_id, tenant_id })
@@ -868,16 +867,15 @@ export async function registerAuthUserRoutes(
     }
 
     let newVerificationToken: string | undefined
+    if (email === null || (email && !EMAIL_FORMAT_RE.test(email)))
+      return reply.status(400).send({ error: 'Valid email required' })
     if (email && email !== user.email) {
-      if (!str(email, 320) || !EMAIL_FORMAT_RE.test(email.trim()))
-        return reply.status(400).send({ error: 'Valid email required' })
-
       // Emails are globally unique (see the unique index above), so check
       // every tenant, not just this one.
-      const existing = await col.findOne({ email: email.toLowerCase() })
+      const existing = await col.findOne({ email })
       if (existing) return reply.status(409).send({ error: 'Email already in use' })
 
-      updateData.email = email.toLowerCase()
+      updateData.email = email
       updateData.email_verified = false // Require re-verification on email change
 
       // Generate new verification token
@@ -892,7 +890,31 @@ export async function registerAuthUserRoutes(
       return reply.status(400).send({ error: 'No fields to update' })
     }
 
-    await col.updateOne({ id: user_id, tenant_id }, { $set: updateData })
+    try {
+      await col.updateOne(
+        { id: user_id, tenant_id },
+        {
+          $set: updateData,
+          // A reset or verification link already sent to the old address must
+          // not work on the account any more.
+          ...(updateData.email
+            ? {
+                $unset: {
+                  password_reset_token_hash: '',
+                  password_reset_token: '',
+                  password_reset_expires: '',
+                  ...(newVerificationToken
+                    ? {}
+                    : { email_verification_token_hash: '', email_verification_expires: '' }),
+                },
+              }
+            : {}),
+        },
+      )
+    } catch (err) {
+      if (isDuplicateKey(err)) return reply.status(409).send({ error: 'Email already in use' })
+      throw err
+    }
 
     // The family list keeps its own copy of a person's name and email. Without this a
     // rename never reaches it, and the family's digests keep going to an address the
@@ -999,15 +1021,15 @@ export async function registerAuthUserRoutes(
       },
     },
     async (request, reply) => {
-      const { app: originApp } = request.body
-      const email = str(request.body.email, 320)
+      const originApp = request.body?.app
+      const email = emailInput(request.body?.email)
 
       if (!email?.includes('@')) {
         return reply.status(400).send({ error: 'Valid email required' })
       }
 
       const col = await getUsersCollection()
-      const user = await col.findOne({ email: email.toLowerCase() })
+      const user = await col.findOne({ email })
 
       // Always return success to prevent email enumeration
       // Only send email if user exists
@@ -1095,6 +1117,12 @@ export async function registerAuthUserRoutes(
       if (!user) {
         return reply.status(400).send({ error: 'Invalid or expired reset token' })
       }
+      // The link only ever goes to the mailbox, so using it proves the address.
+      // An unfinished email-code signup keeps its own verification step.
+      await col.updateOne(
+        { id: user.id, registration_status: { $ne: 'pending' } },
+        { $set: { email_verified: true } },
+      )
 
       return reply.send({ success: true })
     },
@@ -1351,11 +1379,12 @@ export async function registerAuthUserRoutes(
         tenant_id: user.tenant_id,
       })
 
+      const days = pending.remember_me ? 30 : 7
       const token = await auth.sign(
         { sub: user.id, tenant_id: user.tenant_id, roles: user.roles ?? ['viewer'] },
-        '7d',
+        `${days}d`,
       )
-      setSessionCookie(reply, token, 7 * 24 * 60 * 60)
+      setSessionCookie(reply, token, days * 24 * 60 * 60)
 
       const db = await getDb()
       const settings = await db.collection('tenant_settings').findOne({ tenant_id: user.tenant_id })

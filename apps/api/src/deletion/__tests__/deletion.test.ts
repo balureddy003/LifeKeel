@@ -505,6 +505,27 @@ describe('retention sweep', () => {
     expect(await db.collection('job_runs').countDocuments({ job: 'retention', signals: 1 })).toBe(1)
   })
 
+  it('removes join requests, declines and invitations once they stop counting', async () => {
+    const day = 86_400_000
+    const at = (days: number) => new Date(Date.now() + days * day)
+    await db.collection('family_join_requests').insertMany([
+      { tenant_id: A, id: 'old', password_hash: 'h', requested_at: at(-15) },
+      { tenant_id: A, id: 'new', password_hash: 'h', requested_at: at(-1) },
+    ])
+    await db.collection('family_join_blocks').insertMany([
+      { tenant_id: A, email: 'old@x.test', until: at(-1) },
+      { tenant_id: A, email: 'new@x.test', until: at(30) },
+    ])
+    await db.collection('family_member_invites').insertMany([
+      { tenant_id: A, id: 'old', token: 'a', expires_at: at(-1) },
+      { tenant_id: A, id: 'new', token: 'b', expires_at: at(3) },
+    ])
+    await new RetentionWorker(db).run()
+    expect(await db.collection('family_join_requests').distinct('id')).toEqual(['new'])
+    expect(await db.collection('family_join_blocks').distinct('email')).toEqual(['new@x.test'])
+    expect(await db.collection('family_member_invites').distinct('id')).toEqual(['new'])
+  })
+
   it('sweeps marketing-intelligence revenue copies with the billing evidence of a deleted household, and only then', async () => {
     const longAgo = new Date(Date.now() - 8 * 365 * 86_400_000)
     const recent = new Date(Date.now() - 30 * 86_400_000)

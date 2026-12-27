@@ -6,7 +6,7 @@
  * - H4: resetBillingCycles — resets credits when billing_period_end has passed
  */
 
-import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import { MongoClient, type Db } from 'mongodb'
 import {
@@ -19,18 +19,22 @@ import {
 const TENANT_ID = 'cron-test-tenant'
 const TENANT_ID_2 = 'cron-test-tenant-2'
 
-async function seedTenant(db: Db, tenantId: string, opts: {
-  plan?: string
-  status?: string
-  balance?: number
-  currency?: string
-  trialEndsAt?: Date
-  trialExpired?: boolean
-  paymentFailedAt?: Date
-  billingPeriodEnd?: Date
-  stripeCustomerId?: string
-  stripeSubscriptionId?: string
-} = {}) {
+async function seedTenant(
+  db: Db,
+  tenantId: string,
+  opts: {
+    plan?: string
+    status?: string
+    balance?: number
+    currency?: string
+    trialEndsAt?: Date
+    trialExpired?: boolean
+    paymentFailedAt?: Date
+    billingPeriodEnd?: Date
+    stripeCustomerId?: string
+    stripeSubscriptionId?: string
+  } = {},
+) {
   await db.collection('tenants').updateOne(
     { tenant_id: tenantId },
     {
@@ -39,7 +43,14 @@ async function seedTenant(db: Db, tenantId: string, opts: {
         name: tenantId,
         plan: opts.plan ?? 'free',
         status: opts.status ?? 'active',
-        quotas: { events_per_month: 10_000, workflows_per_month: 3, detectors_max: 10, connectors_max: 1, users_max: 1, llm_tokens_per_month: 100_000 },
+        quotas: {
+          events_per_month: 10_000,
+          workflows_per_month: 3,
+          detectors_max: 10,
+          connectors_max: 1,
+          users_max: 1,
+          llm_tokens_per_month: 100_000,
+        },
         billing: {
           credits_balance: opts.balance ?? 10,
           credits_included: 10,
@@ -88,9 +99,30 @@ describe('Billing cron jobs', () => {
     await seedTenant(db, TENANT_ID, { balance: 10 })
 
     await db.collection('outcome_charges').insertMany([
-      { tenant_id: TENANT_ID, event_id: 'evt-1', amount_minor: 50, currency: 'GBP', status: 'pending', created_at: new Date() },
-      { tenant_id: TENANT_ID, event_id: 'evt-2', amount_minor: 75, currency: 'GBP', status: 'pending', created_at: new Date() },
-      { tenant_id: TENANT_ID, event_id: 'evt-3', amount_minor: 100, currency: 'GBP', status: 'invoiced', created_at: new Date() },
+      {
+        tenant_id: TENANT_ID,
+        event_id: 'evt-1',
+        amount_minor: 50,
+        currency: 'GBP',
+        status: 'pending',
+        created_at: new Date(),
+      },
+      {
+        tenant_id: TENANT_ID,
+        event_id: 'evt-2',
+        amount_minor: 75,
+        currency: 'GBP',
+        status: 'pending',
+        created_at: new Date(),
+      },
+      {
+        tenant_id: TENANT_ID,
+        event_id: 'evt-3',
+        amount_minor: 100,
+        currency: 'GBP',
+        status: 'invoiced',
+        created_at: new Date(),
+      },
     ])
 
     const result = await settleOutcomeCharges(db)
@@ -98,10 +130,16 @@ describe('Billing cron jobs', () => {
     expect(result.tenants_processed).toBe(1)
     expect(result.charges_settled).toBe(2)
 
-    const pending = await db.collection('outcome_charges').find({ tenant_id: TENANT_ID, status: 'pending' }).toArray()
+    const pending = await db
+      .collection('outcome_charges')
+      .find({ tenant_id: TENANT_ID, status: 'pending' })
+      .toArray()
     expect(pending.length).toBe(0)
 
-    const invoiced = await db.collection('outcome_charges').find({ tenant_id: TENANT_ID, status: 'invoiced' }).toArray()
+    const invoiced = await db
+      .collection('outcome_charges')
+      .find({ tenant_id: TENANT_ID, status: 'invoiced' })
+      .toArray()
     expect(invoiced.length).toBe(3) // 2 newly invoiced + 1 already invoiced
   })
 
@@ -110,14 +148,77 @@ describe('Billing cron jobs', () => {
     await seedTenant(db, TENANT_ID_2, { balance: 10 })
 
     await db.collection('outcome_charges').insertMany([
-      { tenant_id: TENANT_ID, event_id: 'evt-a', amount_minor: 50, currency: 'GBP', status: 'pending', created_at: new Date() },
-      { tenant_id: TENANT_ID_2, event_id: 'evt-b', amount_minor: 100, currency: 'INR', status: 'pending', created_at: new Date() },
+      {
+        tenant_id: TENANT_ID,
+        event_id: 'evt-a',
+        amount_minor: 50,
+        currency: 'GBP',
+        status: 'pending',
+        created_at: new Date(),
+      },
+      {
+        tenant_id: TENANT_ID_2,
+        event_id: 'evt-b',
+        amount_minor: 100,
+        currency: 'INR',
+        status: 'pending',
+        created_at: new Date(),
+      },
     ])
 
     const result = await settleOutcomeCharges(db)
 
     expect(result.tenants_processed).toBe(2)
     expect(result.charges_settled).toBe(2)
+  })
+
+  it('H3: a run repeated after a crash reuses the idempotency key', async () => {
+    await seedTenant(db, TENANT_ID, { stripeCustomerId: 'cus_1' })
+    const charge = (event_id: string) => ({
+      tenant_id: TENANT_ID,
+      event_id,
+      amount_minor: 50,
+      currency: 'GBP',
+      status: 'pending',
+      created_at: new Date(),
+    })
+    await db.collection('outcome_charges').insertOne(charge('evt-1'))
+    const create = vi.fn(async (..._args: unknown[]) => ({}))
+    const stripe = { invoiceItems: { create } } as never
+
+    await settleOutcomeCharges(db, { stripe })
+    // The process died after Stripe accepted the item and before the write.
+    await db.collection('outcome_charges').updateMany({}, { $set: { status: 'pending' } })
+    await db.collection('outcome_charges').insertOne(charge('evt-2'))
+    await settleOutcomeCharges(db, { stripe })
+
+    const calls = create.mock.calls.map(
+      ([item, opts]) =>
+        [
+          (opts as { idempotencyKey: string }).idempotencyKey,
+          (item as { amount: number }).amount,
+        ] as const,
+    )
+    expect(calls).toHaveLength(3)
+    const repeats = calls.filter(([key]) => key === calls[0]![0])
+    expect(repeats).toHaveLength(2)
+    expect(calls.map(([, amount]) => amount)).toEqual([50, 50, 50])
+  })
+
+  it('H3: keeps charges waiting while the household has no Stripe customer', async () => {
+    await seedTenant(db, TENANT_ID)
+    await db.collection('outcome_charges').insertOne({
+      tenant_id: TENANT_ID,
+      event_id: 'evt-1',
+      amount_minor: 50,
+      currency: 'GBP',
+      status: 'pending',
+    })
+    const create = vi.fn()
+    const result = await settleOutcomeCharges(db, { stripe: { invoiceItems: { create } } as never })
+    expect(result.charges_settled).toBe(0)
+    expect(create).not.toHaveBeenCalled()
+    expect(await db.collection('outcome_charges').countDocuments({ status: 'pending' })).toBe(1)
   })
 
   it('H3: does nothing when there are no pending charges', async () => {
@@ -216,6 +317,22 @@ describe('Billing cron jobs', () => {
     expect(tenant?.['status']).toBe('suspended')
     expect(tenant?.['plan']).toBe('free')
     expect(tenant?.['billing']?.['credits_balance']).toBe(0)
+  })
+
+  it('H6: downgrades once, so later runs leave the credit balance alone', async () => {
+    await seedTenant(db, TENANT_ID, {
+      status: 'past_due',
+      plan: 'growth',
+      balance: 200,
+      paymentFailedAt: new Date(Date.now() - 8 * 86_400_000),
+    })
+    await recoverPastDueTenants(db)
+    await db
+      .collection('tenants')
+      .updateOne({ tenant_id: TENANT_ID }, { $set: { 'billing.credits_balance': 3 } })
+    expect((await recoverPastDueTenants(db)).downgraded).toBe(0)
+    const tenant = await db.collection('tenants').findOne({ tenant_id: TENANT_ID })
+    expect(tenant?.['billing']?.['credits_balance']).toBe(3)
   })
 
   it('H6: does not act on past_due tenant within grace period', async () => {
